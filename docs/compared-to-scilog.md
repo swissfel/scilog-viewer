@@ -1,98 +1,115 @@
 # The SciLog viewer, next to SciLog itself
 
-*A short tour of what this viewer does differently, and why.*
+*What this viewer does differently, and how it is built underneath.*
 
-The viewer is not a replacement for SciLog and does not try to be one. It is a second way to
-**read and write the very same logbooks**: it calls SciLog's own API with your own token, writes
-through SciLog's own editor, and obeys SciLog's own permissions and edit periods. Everything it
-shows comes from SciLog, and everything you write goes back into SciLog, where SciLog's page shows
-it as usual.
+The viewer is not a replacement for SciLog and does not try to be one. It is a **second client for
+the same logbooks**: it calls SciLog's own API (`/api/v1`, LoopBack) with your own bearer token,
+writes posts through the same editor SciLog uses (CKEditor 5, same version), and obeys SciLog's own
+permissions and edit periods. Everything it shows comes from SciLog and everything written goes
+back there, where SciLog's own page shows it as usual.
 
-It exists because reading during a beamtime asks for something slightly different from what a
-dashboard is built for: hundreds of posts in a night, read on a screen in the hutch, on a laptop in
-the control room, or on a phone while something else is running. Everything below grew out of that,
-and none of it is a criticism of SciLog, whose job is wider than this one.
+It grew out of one situation: reading and writing a beamtime logbook of a few thousand posts, on a
+console in the hutch, on a laptop in the control room, and on a phone while something is running.
+Nothing below is a criticism of SciLog, whose job is the wider one.
 
 ---
 
-## 1. Fundamentals — what is actually different underneath
+## 1. How it is built
 
-- **One logbook as a continuous flow of days.** Instead of a dashboard of widgets and pages, a
-  logbook is one scrollable stream, newest at the bottom, with new posts appearing by themselves as
-  they are written. Reading a shift means scrolling, not paging.
-- **A long logbook opens at its end.** The newest posts are on the screen immediately; older days
-  fill in above while you read, each piece larger than the last. A logbook of a few thousand posts
-  is usable within a second rather than after it has all arrived.
-- **Everything runs on your own machine.** A small local server (Python) serves the page to
-  `127.0.0.1` and talks to SciLog with your token. No third party is involved, nothing is stored
-  outside your computer, and the page never reaches SciLog from the browser.
-- **Your account, your rights.** The viewer has no accounts, no roles and no rules of its own: what
-  you may read and change is exactly what SciLog grants your token.
-- **Read-only until you say otherwise.** Writing is switched off per logbook and must be turned on
-  deliberately. A misplaced click cannot change a logbook that has not been opened for writing.
-- **Logbooks can be kept for offline reading.** Chosen logbooks are copied onto your own computer —
-  posts, tasks, figures and attachments — and are read when SciLog cannot be reached: no network, or
-  a token that has run out. Read-only, naturally, since writing needs SciLog.
-- **It runs where you are.** The same viewer is a program for Linux, Windows and macOS (with
-  installers and a desktop icon), an Android app with its own SciLog login, and a Python package.
+- **A local server plus a page, with no build step.** A Python server (tornado, ~1400 lines) serves
+  a page of plain ES2020 — about 185 kB of JavaScript, no framework, no bundler, no npm. The files
+  on disk are the files the browser gets, so a change is a reload.
+- **The server is the SciLog client, not the browser.** All SciLog calls are made in Python
+  (`requests`, `Authorization: Bearer …`); the page only ever talks to `127.0.0.1`. Two useful
+  consequences: the browser's cross-origin rules never enter into it, and the token never reaches
+  the page.
+- **Three dependencies**: `tornado`, `requests`, `nh3`. That is what makes a one-file build
+  (PyInstaller) and an Android app realistic.
+- **A store in the server.** Posts are held per logbook and refreshed incrementally — SciLog is
+  asked only for snippets changed after the newest `updatedAt` already held — with a disk cache for
+  images and attachments keyed by `fileId`, so a figure is fetched from SciLog once per machine.
+- **Post HTML is cleaned server-side** with `nh3` (Rust *ammonia*) against an allow-list, and
+  rewritten on the way out: CKEditor's `img title=<fileHash>` becomes `/img/<fileId>` at the stored
+  width, attachments become `/file/<fileId>`. Interactive HTML plots are served from the same
+  server under `Content-Security-Policy: sandbox allow-scripts`, so they run in an origin of their
+  own with no access to the page or the token.
+- **Local does not mean unguarded.** The server binds loopback only, rejects requests whose `Host`
+  is not `localhost`/`127.0.0.1` (DNS rebinding), checks a key of its own, and requires a custom
+  header plus a same-origin check on every write.
 
-## 2. Reading and finding things — the day-to-day
+## 2. Reading a long logbook
 
-- **A day header that stays put**, telling you which day you are in and which part of it you are
-  reading: night, morning, noon, afternoon, evening, late. On a long night shift this answers
-  "when was this?" without a single click.
-- **A scroll rail down the right side**, with a handle wide enough for a thumb and a mark for every
-  day. While you hold it, it says where it would take you — the day, the part of that day, and the
-  heading above that place — so you can aim rather than guess.
-- **Three ways to see the shape of a logbook**, in one pane on the left:
-  - the **outline**: every heading of every post, as one table of contents;
-  - the **stream**: months, days and posts, foldable;
-  - the **map**: the whole flow drawn in miniature, where figures, tables, lists and code are
-    recognisable by their shape alone. A click anywhere jumps there.
-- **Search that forgives typing.** Fuzzy search with previews, which matters when you half-remember
-  a sample name at four in the morning.
-- **Figures you can actually read on a phone.** Images open on their own, pinch- or wheel-zoomable,
-  draggable, dismissed with a double tap. Interactive HTML plots run inline, sandboxed.
-- **Views side by side.** The viewer's own views of the flow (all, mine, by tag) sit next to
-  **SciLog's own views**, which are listed, told apart when they share a name, and can be renamed,
-  changed or removed — with a local copy kept first, just in case.
-- **Tasks in a pane**, which can be dragged into the order that suits the experiment; that order is
-  stored in SciLog, so it is there for everyone.
-- **A link to a single post**, alone or in its context, for pasting into a message or a report.
-- **A quick flick upwards offers the way back to the top**, and withdraws by itself if unused.
+- **It is read from its end, in pieces.** The newest ~50 posts first, then older pieces of growing
+  size, paged by `createdAt` with `before=`. Posts sharing one instant are handled explicitly: if a
+  piece brings nothing new, the next request asks for more rather than stepping past that instant
+  and losing them. The last day is therefore on screen in about a second, whatever the size of the
+  logbook.
+- **The scroll position is anchored from the bottom** while older days are inserted above, so
+  reading is never pushed around by what arrives.
+- **Rendering is kept cheap**: `content-visibility: auto` on posts, one `IntersectionObserver`
+  reused across redraws, and each post's headings parsed once and cached by `(id, updatedAt)`.
+- **A sticky day header** that also names the part of the day on screen (night, morning, noon,
+  afternoon, evening, late), derived from each post's own timestamp.
+- **A scroll rail** down the right: a touch-sized handle, a tick per day, and — while held — the
+  day, the part of day and the nearest heading above that point. Its index of positions is computed
+  once per change, so dragging through thousands of posts costs nothing per step.
 
-## 3. Writing — deliberately close to SciLog
+## 3. Finding things
 
-- **SciLog's own editor** (CKEditor 5, the same version), so a post written here looks exactly like a
-  post written there, and nothing needs converting.
-- **Images are uploaded as they are pasted or dropped**, into SciLog, at once.
-- **Drafts are kept in the browser** until saved, so a closed laptop does not lose a half-written post.
-- **Comments, replies and a post's details** work as they do in SciLog.
-- **Markdown shortcuts as in SciLog**: `#` for a heading, `##` for a subheading.
-- **SciLog's edit rules are respected**, including the edit period and whose posts you may change.
+- **One pane, three views, only the visible one drawn**: the **outline** (every heading of every
+  post), the **stream** (months, days, posts) and the **map** (the flow in miniature, where
+  figures, tables, lists and code are recognisable by shape). They grow with the logbook exactly as
+  the flow does — older material inserted above, scroll preserved.
+- **Fuzzy search in a Web Worker** (`search-worker.js`), so typing, scrolling and the phone's Back
+  button stay responsive while a large logbook is searched. Words are folded (accents, case) and
+  cached per post; results come back scored, with previews.
+- **Views side by side**: the viewer's own (all, mine, by tag) next to **SciLog's own views**,
+  which are listed, told apart when they share a name, and can be renamed, changed or deleted — a
+  local copy is written first.
+- **Tasks** in a pane, draggable into order; that order is stored back in SciLog, so everyone sees
+  it.
 
-## 4. When something is away
+## 4. Writing
 
-- **SciLog unreachable**: the kept copies are read instead, and the viewer says plainly that this is
-  what you are looking at.
-- **The viewer's own program closed** (usually with the terminal it ran in): the page notices, says
-  so, waits for it, and carries on by itself once it is back — an open editor and its draft are left
-  untouched. Starting the viewer again simply reopens the one that is running.
+- **CKEditor 5, the same version as SciLog**, so a post written here is byte-for-byte the same kind
+  of HTML. Images upload to SciLog as they are pasted or dropped; drafts stay in the browser until
+  saved.
+- **Markdown shortcuts as in SciLog**: `#` heading, `##` subheading — the heading models are named
+  as CKEditor names them, which is what the autoformat derives the hash count from.
+- **Writing is off until switched on per logbook**, and SciLog's edit period and ownership rules
+  are passed through rather than worked around.
+- Comments, replies and post details behave as in SciLog.
 
-## 5. Smaller comforts
+## 5. When something is away
 
-- **Keyboard throughout**: panes, search, tasks and the outline all have a key.
-- **Dark and light** follow the system.
-- **Narrow screens** are a first-class case, not an afterthought: panes fold, the rail widens for
-  touch, and labels shorten rather than wrap.
-- **A made-up logbook** (`--demo`) of 1729 posts with generated figures, for trying the viewer, for
-  tests and for demonstrations, with no SciLog account and no network at all.
+- **Logbooks kept on this computer**: chosen logbooks are read to their first post and written into
+  the viewer's cache — posts, tasks, and the figures and attachments in the same file cache the
+  pages are served from. When SciLog cannot be reached (no network, a token that has run out) those
+  copies are read instead, marked as copies, read-only. A failure that is *not* a missing SciLog —
+  a logbook you may not see — stays an error, deliberately.
+- **The viewer's own program closed**: the page notices, says so, polls `/api/alive`, and continues
+  by itself when it returns. Its key is kept between starts, so a tab left open is let back in; a
+  second start hands the browser to the viewer already running instead of taking another port.
+
+## 6. The same thing elsewhere
+
+- **Android**: the identical Python server runs inside the app (Chaquopy) with the page in a
+  WebView, and SciLog's own login (PSI account, MFA) happens in-app so no token is copied by hand.
+- **One-file programs** for Linux, Windows and macOS, plus `.deb`, `.rpm` and a Windows installer
+  with a desktop entry.
+- **A browser-only build** (`scilog_viewer/web/`) where a single script replaces the server in the
+  page. It is finished and tested, and today it can only read copies kept in the browser: SciLog's
+  API answers a cross-origin call for `https://scilog.psi.ch` alone, so a viewer served from any
+  other origin is refused before it starts. One allow-listed origin, or the static build served
+  from SciLog itself, would open it.
+- **A generated logbook** (`--demo`, 1729 posts with drawn figures) for trying it, for tests and
+  for demonstrations with no account and no network.
 
 ---
 
 ## In short
 
-SciLog keeps the data, the accounts and the authority; the viewer is one more window onto it, shaped
-for reading a beamtime quickly and for the places where a browser tab and a network are not a given.
-Every improvement above is welcome to be taken into SciLog itself, and we would be glad to help with
-that.
+SciLog keeps the data, the accounts and the authority. This is one more window onto it, built small
+and dependency-light so that it can run on a console, in a phone app or as a single file, and
+shaped for reading a beamtime quickly. Any of it is welcome to be taken into SciLog itself, and we
+would be glad to help.
