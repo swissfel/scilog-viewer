@@ -21,6 +21,7 @@ import html.parser
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import time
@@ -29,6 +30,8 @@ from pathlib import Path
 URL = os.environ.get("SCILOG_URL", "https://scilog.psi.ch/api/v1")
 CONFIG_DIR = Path(os.environ.get("SCILOG_VIEWER_HOME") or Path.home() / ".config" / "scilog-viewer")
 TOKEN_PATH = CONFIG_DIR / "token"
+#: the viewer's own key for the browser, kept between starts (see server_key)
+KEY_PATH = CONFIG_DIR / "key"
 #: also read: eco keeps the same token here
 ECO_TOKEN_PATH = Path.home() / ".eco" / "scilog_token"
 PAGE = 500  # snippets per request
@@ -48,6 +51,33 @@ def cache_dir():
     path = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "scilog-viewer"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def server_key(path=None):
+    """The key the viewer's page shows to the viewer's own server, kept in a file.
+
+    It used to be new at every start, which turned away every page left open: a tab from
+    before the restart, a bookmark, the browser's history. Kept, a restart on the same port
+    is invisible to the browser -- the page reloads and goes on. It is readable only by
+    you, in the same place as the SciLog token (which is the greater secret of the two);
+    where nothing can be written it lasts for this start alone, as before.
+    """
+    path = Path(path or KEY_PATH)
+    try:
+        kept = _clean(path.read_text())
+        if len(kept) >= 20:
+            return kept
+    except OSError:
+        pass
+    value = secrets.token_urlsafe(24)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(value + "\n")
+    except OSError:
+        pass
+    return value
 
 
 def token(path=None):

@@ -606,3 +606,46 @@ body.has-tasks #to-bottom { right: calc(var(--tasks-width, 340px) + 24px); }
 .tk-guide .tk-row { margin-top: 4px; }
 .tk-alt { color: var(--muted); font-size: .9em; }
 .tk-paste { margin: 10px 0 4px; font-weight: 600; }
+
+/* the viewer's own program is away (app.js): a bar at the foot of the page, out of the way of
+   what is being read, saying what happened and waiting for it to answer again */
+#gone { position: fixed; left: 50%; transform: translateX(-50%); bottom: 14px; z-index: 60;
+  max-width: min(680px, calc(100vw - 24px)); display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+  padding: 10px 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--panel);
+  color: var(--fg); box-shadow: 0 2px 12px var(--shadow); font-size: .94em; }
+#gone[hidden] { display: none; }
+#gone .g-what { flex: 1 1 320px; min-width: 0; }
+#gone .g-what.back { color: var(--accent); }
+#gone .g-how { background: var(--code); padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+#gone .g-wait { color: var(--muted); white-space: nowrap; }
+#gone button { font: inherit; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); cursor: pointer; }
+@media (max-width: 600px) { #gone { bottom: 8px; padding: 8px 10px; } }
+
+/* the logbooks kept on this computer (offline.js): the same panel the browser-only viewer has */
+#offline-dialog { width: min(700px, 96vw); max-height: 92vh; padding: 0; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--bg); color: var(--fg); display: flex; flex-direction: column; }
+#offline-dialog:not([open]) { display: none; }
+#offline-dialog::backdrop { background: rgba(0, 0, 0, .35); }
+#offline-dialog .of-body { padding: 10px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+#offline-dialog .of-body > p { margin: 0; }
+#offline-dialog code { background: var(--code); padding: 0 4px; border-radius: 3px; overflow-wrap: anywhere; }
+#offline-dialog .of-muted { color: var(--muted); font-size: .88em; }
+#offline-dialog .of-bad { color: #c62828; }
+@media (prefers-color-scheme: dark) { #offline-dialog .of-bad { color: #ff8a80; } }
+#offline-dialog .of-tools { display: flex; gap: 8px; align-items: baseline; font-size: .92em; }
+#offline-dialog ul { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px;
+  max-height: 46vh; overflow-y: auto; }
+#offline-dialog li { border-top: 1px solid var(--line); }
+#offline-dialog li:first-child { border-top: 0; }
+#offline-dialog li label { display: flex; gap: 8px; align-items: baseline; padding: 6px 10px; cursor: pointer; }
+#offline-dialog li label:hover { background: var(--panel); }
+#offline-dialog li .of-name { font-weight: 600; overflow-wrap: anywhere; }
+#offline-dialog li .of-kept { margin-left: auto; text-align: right; white-space: nowrap; font-size: .82em; color: var(--muted); }
+#offline-dialog li .of-kept.yes { color: var(--accent); }
+#offline-dialog .of-foot { display: flex; gap: 8px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+#offline-dialog .of-status { flex: 1 1 100%; font-size: .88em; color: var(--muted); min-width: 0; }
+#offline-dialog .of-status:empty { display: none; }
+#offline-dialog .of-foot > button:first-of-type { margin-left: auto; }
+#offline-button { flex: 0 0 auto; white-space: nowrap; }
+@media (max-width: 1500px) { #offline-button .lbl { display: none; } }

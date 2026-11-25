@@ -155,9 +155,25 @@ The viewer is a small local server plus a web page; SciLog's API does not accept
   the token is taken over by itself. Links to other sites open in your browser; attachments go to Downloads.
   A picture opened from a post zooms with a pinch; Back closes it.
 
+## When SciLog, or the viewer itself, is away
+
+**Logbooks kept on this computer** (📴 in the bar): check the ones to keep. Each is read down to its first post
+and written into the viewer's cache (`~/.cache/scilog-viewer/offline`, with the figures and attachments in the
+file cache the viewer already serves from), so it can be read with no network, no token, or a token that has run
+out: the picker then lists the copies, marked as copies. Unchecking one removes it, with the files no other copy
+wants; "text only" keeps a copy small. The copying runs in the viewer, not in the page, so closing the page does
+not stop it. Writing needs SciLog, so a copy is read-only. Anyone using this account can read the copies.
+
+**The viewer's own program closed** (most often with the terminal it ran in): the page says so in a bar at its
+foot, asks `/api/alive` every two seconds, and carries on by itself the moment the viewer answers -- an open
+editor is left alone, with what you wrote still kept in the browser. Two things make that work: the viewer's key
+is kept in `~/.config/scilog-viewer/key` instead of being new at every start, so a page left open is let back in
+without a new address; and starting the viewer while one is already running opens *that* one in the browser
+rather than a second viewer on another port (`--new` if a second one is really wanted).
+
 ## What it may do
 
-The server binds 127.0.0.1 only and checks a random token (a cookie after the first visit). Writes need a header
+The server binds 127.0.0.1 only and checks a key of its own (a cookie after the first visit). Writes need a header
 only the page itself sends, from the page's own origin. Everything is done with your token, so SciLog decides
 what you can read and change, as in its own page.
 

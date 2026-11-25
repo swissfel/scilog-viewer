@@ -16,7 +16,14 @@ const FIRST = 50, MORE = 200, MOST = 2000;
 // -- helpers -------------------------------------------------------------------------
 
 async function api(path) {
-  const r = await fetch(path, { credentials: "same-origin" });
+  let r;
+  try {
+    r = await fetch(path, { credentials: "same-origin" });
+  } catch (e) {
+    serverGone();            // nothing answers on the port: the program itself is away
+    throw e;
+  }
+  serverBack();
   if (!r.ok) {
     let msg = r.statusText;
     try { msg = (await r.json()).error || msg; } catch (e) { /* not json */ }
@@ -1796,6 +1803,63 @@ function pageBack() {
   return false;
 }
 window.scilogBack = pageBack;
+
+
+// -- the viewer's own program: away, and back again ---------------------------------------------
+// The server is a program on this machine, and it can be closed -- most often by closing the
+// terminal it runs in. Then every call fails at once, with nothing to read: fetch throws rather
+// than answering. Instead of a page that only says "offline", a bar says what happened and what
+// starts it again, asks /api/alive every two seconds by itself, and carries on the moment it is
+// answered. The key is kept between starts, so the page is let back in without a new address.
+// (Only here: in the browser-only viewer the calls go to SciLog, where a failure means something
+// else entirely.)
+const away = { since: 0, timer: null, bar: null };
+
+function serverGone() {
+  if (window.ScilogBrowser || away.timer) return;
+  away.since = Date.now();
+  if (!away.bar) {
+    away.bar = el("div", { id: "gone", role: "alert" });
+    document.body.append(away.bar);
+  }
+  away.bar.replaceChildren(
+    el("span", { class: "g-what" }, "The viewer's program is not running, so there is nothing to read from. "
+      + "It stops when the terminal it was started in is closed."),
+    el("code", { class: "g-how", text: "scilog-viewer" }),
+    el("span", { class: "g-wait" }, el("span", { class: "spinner", "aria-hidden": "true" }), " waiting for it"));
+  away.bar.hidden = false;
+  document.body.classList.add("server-away");
+  away.timer = setInterval(knockOnDoor, 2000);
+  knockOnDoor();
+}
+
+async function knockOnDoor() {
+  try {
+    const r = await fetch("/api/alive", { cache: "no-store" });
+    if (!r.ok) return;
+  } catch (e) {
+    return;                  // still away
+  }
+  clearInterval(away.timer);
+  away.timer = null;
+  // An open editor holds something unsaved, so the page is not taken away under it: the
+  // draft is in this browser, and saving it again now reaches the viewer. Otherwise the
+  // page starts afresh, which is the shortest way back to a logbook read to the end.
+  if (document.querySelector("dialog[open]")) {
+    away.bar.replaceChildren(el("span", { class: "g-what back" }, "The viewer is running again. "
+      + "What you were writing is kept here: save it once more."),
+      el("button", { onclick: () => location.reload() }, "Reload the page"));
+    return;
+  }
+  location.reload();
+}
+
+function serverBack() {
+  if (!away.timer && away.bar && !away.bar.hidden) return;   // the bar itself says what to do
+  if (away.timer) { clearInterval(away.timer); away.timer = null; }
+  if (away.bar) away.bar.hidden = true;
+  document.body.classList.remove("server-away");
+}
 
 // once every script of the page is there (tasks.js, rail.js, ... come after this one): what main() starts
 // can otherwise call into one not loaded yet when SciLog answers quickly

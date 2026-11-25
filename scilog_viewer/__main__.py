@@ -13,6 +13,8 @@ parser.add_argument("--port", type=int, default=DEFAULT_PORT)
 parser.add_argument("--no-browser", action="store_true", help="only print the address")
 parser.add_argument("--parent", type=int, help="end when this process has ended")
 parser.add_argument("--quiet", action="store_true", help="no request log")
+parser.add_argument("--new", action="store_true",
+                    help="start another viewer even if one is running (otherwise the running one is opened)")
 parser.add_argument("--token", action="store_true", help="keep your SciLog token (asked without echo), then exit")
 parser.add_argument("--demo", nargs="?", const="", metavar="DIR",
                     help="read a made-up logbook instead of SciLog (generated once, in DIR or in the cache): "
@@ -50,19 +52,43 @@ if args.demo is not None:
 
     store = Store(open_demo(args.demo or None))
 
-try:
-    app = ScilogApp(port=args.port, store=store, token=os.environ.pop(TOKEN_ENV, None)).start()
-except OSError:  # the port is taken (another viewer?): any free one
-    print(f"port {args.port} is in use, taking another", flush=True)
-    app = ScilogApp(port=0, store=store, token=os.environ.pop(TOKEN_ENV, None)).start()
-print(f"scilog viewer: {app.url}", flush=True)
-if not args.no_browser:
+
+def viewer_on(port):
+    """A viewer already listening there (its own name, asked without the key), or None."""
+    import json as _json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/alive", timeout=2) as answer:
+            return _json.loads(answer.read().decode()).get("scilog_viewer") is True or None
+    except Exception:
+        return None
+
+
+def show(url):
+    if args.no_browser:
+        return
     from scilog_viewer.client import can_open_browser
 
     if can_open_browser():
         import webbrowser
 
-        webbrowser.open(app.url)
+        webbrowser.open(url)
+
+
+try:
+    app = ScilogApp(port=args.port, store=store, token=os.environ.pop(TOKEN_ENV, None)).start()
+except OSError:  # the port is taken: by a viewer, or by something else entirely
+    if viewer_on(args.port) and not args.new:
+        # One viewer is enough: hand it the browser rather than start a second one beside
+        # it. The key is kept between starts, so the page it opens is already allowed in.
+        print(f"a viewer is already running: http://localhost:{args.port}/", flush=True)
+        show(f"http://localhost:{args.port}/")
+        raise SystemExit(0)
+    print(f"port {args.port} is in use, taking another", flush=True)
+    app = ScilogApp(port=0, store=store, token=os.environ.pop(TOKEN_ENV, None)).start()
+print(f"scilog viewer: {app.url}", flush=True)
+show(app.url)
 
 
 def parent_alive():

@@ -183,6 +183,10 @@ class Store:
         # None: not chosen yet -- on a shared account nothing is read until it is
         self.access = "given" if reader is not None else None
         self._temporary = None  # (token, until): never written anywhere
+        from scilog_viewer.offline import Copies
+
+        #: logbooks kept on this computer, read when SciLog cannot be (offline.py)
+        self.offline = Copies(self)
 
     #: the longest a temporary token is used (hours), whatever its own expiry says
     TEMPORARY_HOURS = 8
@@ -248,7 +252,17 @@ class Store:
         return self.token_status()
 
     def list_logbooks(self):
-        rows = self.reader.logbooks()
+        try:
+            rows = self.reader.logbooks()
+        except Exception as exc:
+            # No SciLog right now: the copies kept here are what there is to read. They are
+            # marked, so the page can say so rather than look like the whole of SciLog.
+            from scilog_viewer import offline as _offline
+
+            kept = self.offline.logbooks() if _offline.unreachable(exc) else []
+            if not kept:
+                raise
+            return kept
         for lb in rows:
             lb["url"] = f"{SCILOG_WEB}/logbooks/{lb['id']}/dashboard"
         return rows
@@ -479,6 +493,22 @@ class Store:
             return False
 
     def posts(self, logbook_id, since=None, newest=None, before=None):
+        """As _posts, but answered from the copy kept here when SciLog cannot be reached."""
+        try:
+            return self._posts(logbook_id, since=since, newest=newest, before=before)
+        except Exception as exc:
+            from scilog_viewer import offline as _offline
+
+            if not (_offline.unreachable(exc) and self.offline.has(logbook_id)):
+                raise
+            self.logbooks.pop(logbook_id, None)       # whatever was half-read of it
+            if not self.offline.load(logbook_id):
+                raise
+            answer = self._posts(logbook_id)          # now out of the copy alone
+            answer["offline"] = True
+            return answer
+
+    def _posts(self, logbook_id, since=None, newest=None, before=None):
         """{"posts": [...], "removed": [ids], "since": iso, "from": iso, "whole": bool}:
         everything the first time (since=None), afterwards what changed after `since`.
 
@@ -1025,6 +1055,24 @@ class _Static(tornado.web.StaticFileHandler):
         self.set_header("Cache-Control", "no-cache")
 
 
+class _Alive(_Base):
+    """Is a viewer already here, and is it still here?
+
+    The one answer given without the key, because it is no answer: its own name and the
+    port it listens on, nothing of SciLog's and nothing of yours. A second start asks it
+    before taking a port of its own, and the page asks it while the server is away, to
+    know when it is back.
+    """
+
+    def prepare(self):
+        if not self.local_host():
+            raise tornado.web.HTTPError(403, reason="not a local address")
+
+    def get(self):
+        self.set_header("Cache-Control", "no-store")
+        self.finish({"scilog_viewer": True, "port": self.app.port})
+
+
 class _Me(_Base):
     async def get(self):
         self.finish(await self.blocking(self.app.store._public_me))
@@ -1180,6 +1228,65 @@ class _WriteLogbook(_Write):
         await self.run(self.app.store.set_write_logbook, b.get("logbook"), bool(b.get("on", True)))
 
 
+class _Offline(_Base):
+    """The copies kept on this computer: what is kept, and how a copy being made is going."""
+
+    async def get(self):
+        store = self.app.store
+        books, reachable, why = [], True, ""
+        try:
+            books = await self.blocking(store.list_logbooks)
+            reachable = not all(b.get("offline") for b in books) or not books
+        except Exception as exc:
+            reachable, why = False, str(exc)
+        self.finish({"rows": store.offline.rows(), "books": books, "reachable": reachable, "why": why,
+                     "free": store.offline.free(), "where": str(store.offline.where), "job": store.offline.job})
+
+
+class _OfflineKeep(_Write):
+    """Keep the checked logbooks here and drop the rest.
+
+    The copying itself runs beside the answer, because a logbook of a few thousand posts
+    with its figures takes minutes, not milliseconds: this says yes at once and the page
+    follows it with /api/offline, which carries the job.
+    """
+
+    async def post(self):
+        store = self.app.store
+        body = self.body()
+        keep = [i for i in (body.get("keep") or []) if _ID.match(str(i))]
+        with_files = bool(body.get("files", True))
+        if store.offline.job and not store.offline.job.get("ended"):
+            raise tornado.web.HTTPError(409, reason="a copy is being made already")
+        for row in store.offline.rows():
+            if row["id"] not in keep:
+                await self.blocking(store.offline.drop, row["id"])
+        if not keep:
+            self.finish({"ok": True, "job": None})
+            return
+        store.offline.job = {"doing": "starting", "done": 0, "of": 0, "logbook": keep[0],
+                             "left": len(keep), "error": "", "ended": False}
+        IOLoop.current().run_in_executor(self.app.pool, _keep_them, store, keep, with_files)
+        self.finish({"ok": True, "job": store.offline.job})
+
+
+def _keep_them(store, keep, with_files):
+    """One logbook after another, in the pool, with the job saying where it is."""
+    job = store.offline.job
+    for n, logbook_id in enumerate(keep):
+        job.update(logbook=logbook_id, left=len(keep) - n, done=0, of=0, doing="starting")
+
+        def note(doing, done, of, _job=job):
+            _job.update(doing=doing, done=done, of=of)
+
+        try:
+            store.offline.keep(logbook_id, with_files=with_files, note=note)
+        except Exception as exc:
+            job["error"] = f"{(store.offline._read(logbook_id) or {}).get('name') or logbook_id}: {exc}"
+            break
+    job.update(ended=True, doing="done")
+
+
 class _Logbooks(_Base):
     async def get(self):
         self.finish({"logbooks": await self.blocking(self.app.store.list_logbooks)})
@@ -1234,7 +1341,7 @@ class ScilogApp:
 
     def __init__(self, port=DEFAULT_PORT, host="127.0.0.1", store=None, token=None):
         self.port, self.host = port, host
-        self.token = token or secrets.token_urlsafe(24)
+        self.token = token or logs_scilog.server_key()
         self.store = store or Store()
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scilog-viewer")
         self._thread = self._loop = self._server = self._error = None
@@ -1245,10 +1352,13 @@ class ScilogApp:
             [
                 (r"/", _Index),
                 (r"/static/(.*)", _Static, {"path": STATIC_DIR}),
+                (r"/api/alive", _Alive),
                 (r"/api/me", _Me),
                 (r"/api/token", _Token),
                 (r"/api/token/set", _TokenSet),
                 (r"/api/access", _Access),
+                (r"/api/offline", _Offline),
+                (r"/api/offline/keep", _OfflineKeep),
                 (r"/api/logbooks", _Logbooks),
                 (r"/api/posts", _Posts),
                 (r"/api/edit/([0-9a-f]{24})", _Edit),

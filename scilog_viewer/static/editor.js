@@ -34,11 +34,18 @@ function loadEditorCode() {
 }
 
 async function writeApi(path, method, body, isForm = false) {
-  const r = await fetch(path, {
-    method, credentials: "same-origin",
-    headers: Object.assign({ "X-Eco-Scilog": "1" }, isForm ? {} : { "Content-Type": "application/json" }),
-    body: isForm ? body : JSON.stringify(body),
-  });
+  let r;
+  try {
+    r = await fetch(path, {
+      method, credentials: "same-origin",
+      headers: Object.assign({ "X-Eco-Scilog": "1" }, isForm ? {} : { "Content-Type": "application/json" }),
+      body: isForm ? body : JSON.stringify(body),
+    });
+  } catch (e) {            // the viewer's own program is away: the bar says so and waits for it
+    if (typeof serverGone === "function") serverGone();
+    throw new Error("the viewer's program is not running: what you wrote is kept here");
+  }
+  if (typeof serverBack === "function") serverBack();
   let data = {};
   try { data = await r.json(); } catch (e) { /* empty */ }
   if (!r.ok) throw new Error(data.error || `${r.status} ${r.statusText}`);

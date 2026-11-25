@@ -861,3 +861,166 @@ def test_a_plugin_provides_the_beamline_account(tmp_path, monkeypatch):
     client._functional.clear()  # what a refused token does
     client.reader()
     assert len(client.functional_login.calls) == 2
+
+
+# -- a viewer that was closed, and one that is started twice -----------------------------------
+
+
+def test_alive_is_answered_without_the_key_and_says_nothing_else(server):
+    """How a second start, and a page whose server went away, recognise a viewer."""
+    answer = json.load(urllib.request.urlopen(f"http://localhost:{server.port}/api/alive"))
+    assert answer == {"scilog_viewer": True, "port": server.port}
+    with pytest.raises(urllib.error.HTTPError) as err:          # everything else still needs the key
+        urllib.request.urlopen(f"http://localhost:{server.port}/api/me")
+    assert err.value.code == 403
+
+
+def test_the_key_is_kept_so_a_page_left_open_is_let_back_in(tmp_path, monkeypatch):
+    """The page's cookie outlives the program: a restart used to turn it away with a 403."""
+    monkeypatch.setenv("SCILOG_VIEWER_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(logs_scilog, "KEY_PATH", tmp_path / "config" / "key")
+    first = logs_scilog.server_key()
+    assert len(first) >= 20
+    assert logs_scilog.server_key() == first                          # the same at the next start
+    assert (tmp_path / "config" / "key").stat().st_mode & 0o077 == 0  # and nobody else's to read
+
+    was = ScilogApp(port=0, store=Store(_FakeReader(), cache_dir=tmp_path / "f")).start()
+    key, port = was.token, was.port
+    was.stop()
+    again = ScilogApp(port=0, store=Store(_FakeReader(), cache_dir=tmp_path / "f")).start()
+    try:
+        assert again.token == key                                # the cookie of the open page still fits
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        opener.addheaders = [("Cookie", f"scilog_viewer_token={key}")]
+        assert opener.open(f"http://localhost:{again.port}/api/logbooks").status == 200
+    finally:
+        again.stop()
+
+
+# -- logbooks kept on this computer ------------------------------------------------------------
+
+
+class _Unplugged(_FakeReader):
+    """SciLog as it is on a train: nothing answers."""
+
+    def __init__(self):
+        super().__init__()
+        self.away = False
+
+    def _check(self):
+        if self.away:
+            import requests.exceptions
+
+            raise requests.exceptions.ConnectionError("no route to scilog.psi.ch")
+
+    def posts(self, *a, **k):
+        self._check()
+        return super().posts(*a, **k)
+
+    def newest_posts(self, *a, **k):
+        self._check()
+        return super().newest_posts(*a, **k)
+
+    def logbooks(self):
+        self._check()
+        return super().logbooks()
+
+    def file(self, file_id):
+        self._check()
+        return super().file(file_id)
+
+
+def _with_copies(tmp_path, reader=None):
+    store = Store(reader or _Unplugged(), cache_dir=tmp_path / "files")
+    store.offline.where = tmp_path / "offline"
+    return store
+
+
+def test_a_kept_logbook_is_read_when_scilog_cannot_be(tmp_path):
+    store = _with_copies(tmp_path)
+    store._reader.rows[0]["files"] = [{"fileId": "a" * 24, "fileHash": "H1"}]
+
+    row = store.offline.keep(LB)
+    assert row["posts"] == 2 and row["files"] == 1 and row["bytes"] > 0
+    assert [r["id"] for r in store.offline.rows()] == [LB]
+
+    store._reader.away = True                       # the network goes
+    store.logbooks.clear()                          # and the viewer is started again
+    answer = store.posts(LB)
+    assert [p["id"] for p in answer["posts"]] == ["p1", "p2"]
+    assert answer["offline"] is True and answer["whole"] is True
+    assert [b["name"] for b in store.list_logbooks()] == ["Test log"]
+    assert store.list_logbooks()[0]["offline"] is True
+    assert store.image("a" * 24)[0] == b"<html><script>1</script></html>"   # out of the file cache
+
+
+def test_without_a_copy_a_dead_network_is_still_an_error(tmp_path):
+    store = _with_copies(tmp_path)
+    store._reader.away = True
+    with pytest.raises(Exception) as err:
+        store.posts(LB)
+    assert "no route" in str(err.value)
+
+
+def test_a_copy_is_dropped_with_the_files_no_other_copy_wants(tmp_path):
+    store = _with_copies(tmp_path)
+    store._reader.rows[0]["files"] = [{"fileId": "a" * 24, "fileHash": "H1"}]
+    store.offline.keep(LB)
+    assert (tmp_path / "files" / ("a" * 24)).exists()
+    store.offline.drop(LB)
+    assert store.offline.rows() == []
+    assert not (tmp_path / "files" / ("a" * 24)).exists()
+    store._reader.away = True
+    with pytest.raises(Exception):
+        store.posts(LB)                              # nothing kept: nothing to fall back on
+
+
+def test_only_the_text_can_be_kept(tmp_path):
+    store = _with_copies(tmp_path)
+    store._reader.rows[0]["files"] = [{"fileId": "a" * 24, "fileHash": "H1"}]
+    row = store.offline.keep(LB, with_files=False)
+    assert row["files"] == 0 and row["with_files"] is False
+    assert not (tmp_path / "files" / ("a" * 24)).exists()
+
+
+def test_a_failure_that_is_not_a_missing_network_stays_a_failure(tmp_path):
+    """A logbook SciLog refuses must not be answered with yesterday's copy."""
+    from scilog_viewer import offline
+
+    assert offline.unreachable(ConnectionResetError("reset")) is True
+    assert offline.unreachable(ValueError("not a logbook id")) is False
+    assert offline.unreachable(KeyError("no post")) is False
+
+
+def test_the_page_can_keep_a_logbook_and_follow_it(tmp_path):
+    """/api/offline and /api/offline/keep, as the panel uses them."""
+    store = Store(_FakeReader(), cache_dir=tmp_path / "files")
+    store.offline.where = tmp_path / "offline"
+    app = ScilogApp(port=0, store=store, token="sesame").start()
+    try:
+        base = f"http://localhost:{app.port}"
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        opener.open(f"{base}/?token=sesame")
+        before = json.load(opener.open(f"{base}/api/offline"))
+        assert before["rows"] == [] and before["reachable"] is True and before["free"] > 0
+
+        ask = urllib.request.Request(f"{base}/api/offline/keep", method="POST",
+                                     data=json.dumps({"keep": [LB], "files": True}).encode(),
+                                     headers={"Content-Type": "application/json", "X-Eco-Scilog": "1"})
+        assert json.load(opener.open(ask))["ok"] is True
+        for _ in range(100):
+            state = json.load(opener.open(f"{base}/api/offline"))
+            if state["job"] and state["job"]["ended"]:
+                break
+            time.sleep(0.05)
+        assert state["job"]["error"] == ""
+        assert [r["id"] for r in state["rows"]] == [LB]
+        assert state["rows"][0]["posts"] == 2
+
+        gone = urllib.request.Request(f"{base}/api/offline/keep", method="POST",
+                                      data=json.dumps({"keep": []}).encode(),
+                                      headers={"Content-Type": "application/json", "X-Eco-Scilog": "1"})
+        opener.open(gone)
+        assert json.load(opener.open(f"{base}/api/offline"))["rows"] == []
+    finally:
+        app.stop()

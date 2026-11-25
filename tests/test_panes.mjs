@@ -68,7 +68,7 @@ w.Element.prototype.scrollTo = function (o) { if (o && typeof o === "object") th
 w.HTMLElement.prototype.focus = function () {};
 // the scripts of the page, in the order index.html loads them, as one script (they share
 // one scope in the browser too); main() is called by hand, below
-const files = ["app.js", "editor.js", "map.js", "views.js", "pin.js", "headings.js", "postmenu.js", "tasks.js", "rail.js"];
+const files = ["app.js", "editor.js", "map.js", "views.js", "pin.js", "headings.js", "postmenu.js", "tasks.js", "rail.js", "offline.js"];
 const src = files.map((n) => fs.readFileSync(`${DIR}/${n}`, "utf8").replace(/\nmain\(\);\s*$/, "\n")).join("\n")
   + "\nObject.assign(window, { main, state, setPane, openLogbook, flowScrolled, hideToTop,"
   + " markDayPart, dayPart, dayTitle, updateRail, drawRailTicks, railState, editorConfig });\n";
