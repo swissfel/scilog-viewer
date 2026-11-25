@@ -58,8 +58,21 @@ again if the icon changes.
 
 **In the browser alone**: the same page as a web site of plain files, with nothing installed and nothing running on
 your side but the browser. `scilog_viewer/web/browser.js` does in the page what the local server does, calling SciLog's
-API directly (SciLog's API allows that from any site), and the service worker `scilog_viewer/web/sw.js` serves the
-images and attachments with your token:
+API directly, and the service worker `scilog_viewer/web/sw.js` serves the images and attachments with your token.
+
+**This needs SciLog's permission, and SciLog does not give it yet.** Its API answers a call from another site only
+for the origins on its own list, and that list holds `https://scilog.psi.ch` alone (measured: a preflight with
+`Origin: https://scilog.psi.ch` comes back with `Access-Control-Allow-Origin`, any other origin with none at all).
+So the site as it stands reads offline copies and nothing else, and the way in is the bookmark below. Two things
+would open it, both small for whoever runs SciLog, and either one is enough:
+
+- **the viewer's domain on that list** (`Access-Control-Allow-Origin`, with `authorization` allowed, which it
+  already is). No cookies are involved -- the token is sent in a header -- so this hands no ambient access to anyone:
+  without a token there is nothing to read.
+- **or the built site served by SciLog itself**, say at `https://scilog.psi.ch/viewer/`: same origin, so no
+  permission is needed at all, no token to copy, and a phone needs only the address.
+
+Building it:
 
 ```bash
 python tools/build_web.py --cname scilog-viewer.example.org   # -> dist/web, for https://scilog.psi.ch
@@ -128,7 +141,7 @@ decides between keeping a token and borrowing it.
 ### From a phone
 
 The viewer is a small local server plus a web page; SciLog's API does not accept calls from pages served elsewhere
-(no CORS), so a page alone (e.g. on GitHub Pages) cannot do it. Ways that work:
+(no CORS for them, as above), so a page alone (e.g. on GitHub Pages) can only read offline copies. Ways that work:
 
 - **through a computer that runs it:** `ssh -L 8798:localhost:8798 that-computer` from the phone (e.g. Termux or
   any SSH app with port forwarding), then open the printed address on the phone;
@@ -178,6 +191,17 @@ pytest
 Two of the tests run the page itself in node: the gestures of the picture window, and a logbook of
 600 posts read from its end with all three panes (`tests/test_panes.mjs`, which needs jsdom --
 `npm install jsdom` here, or `NODE_PATH` to one; without it that test is skipped).
+
+Two more run the browser-only viewer in a real Chromium against `tools/fake_scilog.py` on another port, so
+the calls cross origins as they do to SciLog (`tests/test_web.py`, `tests/test_web_scilog.py`). They need
+**node 20 or newer** and playwright, the version CI uses:
+
+```bash
+npm install --no-save playwright@1.63.0 && npx playwright install chromium   # node 20+
+pytest -q tests/test_web.py tests/test_web_scilog.py                          # ~45 s
+```
+
+Without them both are skipped, so a run that says "skipped" has not tested the browser-only viewer at all.
 
 Releasing: `git config core.hooksPath .githooks` once per clone. Then every push of `main` is a release:
 the pre-push hook tags the next patch version (`v0.2.9` after `v0.2.8`), `publish.yml` puts it on PyPI and
