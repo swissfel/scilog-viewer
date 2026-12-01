@@ -456,6 +456,22 @@ class Reader:
     def delete_view(self, view_id):
         return self._send("DELETE", f"/views/{_quote(view_id)}")
 
+    def create_view(self, payload):
+        """POST views: a new view (name, parentId, configuration; ACLs left out are the parent's)."""
+        return self._send("POST", "/views", json=payload)
+
+    # SciLog's user-preferences: one record per user (by the id of /users/me), which keeps
+    # fields it does not know. Note: SciLog does not limit these records to their user --
+    # any logged-in user can read them -- so only harmless things (a view's id) go there.
+    def preferences(self, user_id):
+        return self.get("/user-preferences", {"where": {"userId": user_id}})
+
+    def create_preferences(self, payload):
+        return self._send("POST", "/user-preferences", json=payload)
+
+    def update_preferences(self, pref_id, payload):
+        return self._send("PATCH", f"/user-preferences/{_quote(pref_id)}", json=payload)
+
     def file(self, file_id):
         """(bytes, content type, file name) of any attachment."""
         r = self.session.get(

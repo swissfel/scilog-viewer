@@ -224,6 +224,12 @@
     view(id) { return this.get(`/views/${encodeURIComponent(id)}`); }
     updateView(id, payload) { return this.send("PATCH", `/views/${encodeURIComponent(id)}`, payload); }
     deleteView(id) { return this.send("DELETE", `/views/${encodeURIComponent(id)}`); }
+    createView(payload) { return this.send("POST", "/views", payload); }
+    // SciLog's user-preferences (client.py: readable by any logged-in user, so only a view's id goes there)
+    me() { return this.get("/users/me"); }
+    preferences(userId) { return this.get("/user-preferences", { where: { userId } }); }
+    createPreferences(payload) { return this.send("POST", "/user-preferences", payload); }
+    updatePreferences(id, payload) { return this.send("PATCH", `/user-preferences/${encodeURIComponent(id)}`, payload); }
   }
 
   // -- a post's HTML (content.py), with the browser's own inert parser ---------------------------
@@ -498,6 +504,9 @@
 
   // -- views (server.py's view_summary / apply_view_changes) ----------------------------------------
 
+  // what the page's view menu can choose (server.py's Store.VIEW_CHOICE)
+  const VIEW_CHOICE = /^(all|mine|tag:[^\x00-\x1f]{1,200}|sv:[0-9a-f]{24})$/;
+
   async function viewVersion(raw) {
     const keep = {};
     for (const k of ["configuration", "description", "location", "name", "parentId"]) keep[k] = raw[k] ?? null;
@@ -528,8 +537,23 @@
     return { id: raw.id, name, description: raw.description || "", owner: raw.ownerGroup || "",
       created: ID.test(raw.id || "") ? parseInt(raw.id.slice(0, 8), 16) : 0,
       on: raw.parentId === logbookId ? "logbook" : "location", personal: name.endsWith("_personal"),
-      template: !!(raw.configuration || {}).isTemplate, panels, version: await viewVersion(raw) };
+      template: !!(raw.configuration || {}).isTemplate,
+      read: Array.isArray(raw.readACL) ? raw.readACL.map(String) : null,
+      edit: Array.isArray(raw.updateACL) ? raw.updateACL.map(String) : null,
+      panels, version: await viewVersion(raw) };
   }
+
+  // server.py's scilog_order, _readers, _editors, default_view_configuration
+  const scilogOrder = (rows, logbookId) => [...rows].sort((a, b) =>
+    (a.parentId !== logbookId) - (b.parentId !== logbookId) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const uniqSorted = (list) => [...new Set(list.filter(Boolean))].sort();
+  const readersOf = (lb) => Array.isArray(lb.readACL) && lb.readACL.length ? uniqSorted(lb.readACL) : uniqSorted([lb.ownerGroup, ...(lb.accessGroups || [])]);
+  const editorsOf = (lb) => Array.isArray(lb.updateACL) && lb.updateACL.length ? uniqSorted(lb.updateACL) : readersOf(lb);
+  const defaultViewConfiguration = (logbookId) => ({ isTemplate: false, widgetConfig: [
+    { cols: 1, rows: 4, y: 0, x: 0, config: { general: { type: "tasks", title: "Tasks" }, filter: {}, view: {} } },
+    { cols: 2, rows: 4, y: 0, x: 1, config: { general: { type: "logbook", title: "Logbook view" },
+      filter: { targetId: logbookId, additionalLogbooks: [], tags: [] },
+      view: { order: ["defaultOrder ASC"], hideMetadata: false, showSnippetHeader: false } } }] });
 
   function tagList(value) {
     if (value == null) return null;
@@ -1414,10 +1438,59 @@
       const lb = await this.reader.logbook(logbookId);
       const parents = [logbookId].concat(ID.test(String(lb.location || "")) ? [lb.location] : []);
       const names = await this.names();
-      const rows = (await this.reader.views(parents)).filter((r) => !r.deleted).sort((a, b) => (a.id < b.id ? -1 : 1));
+      const rows = scilogOrder((await this.reader.views(parents)).filter((r) => !r.deleted), logbookId);
       return { views: await Promise.all(rows.map((r) => viewSummary(r, logbookId, names))),
         logbooks: Object.entries(names).map(([id, name]) => ({ id, name })).sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())),
-        can_edit: this.mayWriteTo(logbookId)[0] };
+        can_edit: this.mayWriteTo(logbookId)[0],
+        access: { me: this.me().email, logbook_read: readersOf(lb), logbook_edit: editorsOf(lb), everyone: EVERYONE_LOGGED_IN } };
+    }
+
+    async setViewAccess(logbookId, viewId, version, read = null, edit = null) {
+      if (![null, "me", "logbook", "everyone"].includes(read) || ![null, "me", "logbook"].includes(edit) || (read == null && edit == null)) {
+        throw bad("choose who can see it or who can change it");
+      }
+      await this.viewForChange(logbookId, viewId, version);
+      const lb = await this.reader.logbook(logbookId), me = this.me().email, payload = {};
+      if (read) payload.readACL = { me: [me], logbook: readersOf(lb), everyone: uniqSorted([...readersOf(lb), EVERYONE_LOGGED_IN]) }[read];
+      if (edit) payload.updateACL = edit === "me" ? [me] : editorsOf(lb);
+      await this.reader.updateView(viewId, payload);
+      return viewSummary(await this.reader.view(viewId), logbookId, await this.names());
+    }
+
+    async createView(logbookId, name, fromView = null, read = "logbook") {
+      this.checkWrite(logbookId);
+      name = String(name || "").trim().slice(0, 120);
+      if (!name) throw bad("a view needs a name");
+      if (!["me", "logbook", "everyone"].includes(read)) throw bad("choose who can see it");
+      const lb = await this.reader.logbook(logbookId);
+      let configuration, description = "";
+      if (fromView) {
+        if (!ID.test(String(fromView))) throw bad("not a view id");
+        const source = await this.reader.view(fromView);
+        if (![logbookId, lb.location].includes(source.parentId)) throw forbidden("that view does not belong to this logbook");
+        configuration = JSON.parse(JSON.stringify(source.configuration || {}));
+        description = source.description || "";
+      } else configuration = defaultViewConfiguration(logbookId);
+      configuration.isTemplate = false;
+      const payload = { name, description, snippetType: "view", parentId: logbookId, configuration };
+      if (lb.location) payload.location = lb.location;
+      if (read !== "logbook") {
+        const me = this.me().email;
+        payload.readACL = read === "me" ? [me] : uniqSorted([...readersOf(lb), EVERYONE_LOGGED_IN, me]);
+      }
+      const made = await this.reader.createView(payload);
+      return viewSummary(await this.reader.view(made.id), logbookId, await this.names());
+    }
+
+    async makeFirst(logbookId, viewId, version) {
+      const raw = await this.viewForChange(logbookId, viewId, version);
+      const rows = scilogOrder((await this.reader.views([logbookId])).filter((r) => !r.deleted), logbookId);
+      if (!rows.length || rows[0].id === viewId) throw bad("this view is already the one SciLog opens first");
+      const first = await this.viewForChange(logbookId, rows[0].id, null);
+      const pick = (v) => Object.fromEntries(["name", "description", "configuration"].filter((k) => v[k] != null).map((k) => [k, v[k]]));
+      await this.reader.updateView(first.id, pick(raw));
+      await this.reader.updateView(viewId, pick(first));
+      return { first: first.id, moved: viewId };
     }
 
     async viewForChange(logbookId, viewId, version) {
@@ -1440,6 +1513,37 @@
       const raw = await this.viewForChange(logbookId, viewId, version);
       await this.reader.deleteView(viewId);
       return { deleted: viewId, name: raw.name };
+    }
+
+    // -- the view last chosen, kept in SciLog (server.py's preferences / remember_view)
+
+    async userId() {
+      const reader = this.reader;
+      if (this._user?.[0] !== reader) this._user = [reader, (await reader.me()).id];
+      return this._user[1];
+    }
+
+    async preferenceRecord() { return (await this.reader.preferences(await this.userId()))[0] || null; }
+
+    async preferences() {
+      if (this.offlineMode || this.unreachable) throw bad("SciLog is not reachable");
+      const mine = (await this.preferenceRecord())?.scilogViewer || {};
+      return { last_view: { ...(mine.lastView || {}) } };
+    }
+
+    async rememberView(logbookId, choice) {
+      if (!ID.test(logbookId || "")) throw bad("not a logbook id");
+      if (typeof choice !== "string" || !VIEW_CHOICE.test(choice)) throw bad("not a view the page offers");
+      const record = await this.preferenceRecord();
+      const mine = { ...(record?.scilogViewer || {}) };
+      const last = { ...(mine.lastView || {}) };
+      if (last[logbookId] !== choice) {
+        last[logbookId] = choice;
+        mine.lastView = last;
+        if (record) await this.reader.updatePreferences(record.id, { scilogViewer: mine });
+        else await this.reader.createPreferences({ userId: await this.userId(), collections: [], scilogViewer: mine });
+      }
+      return { last_view: last };
     }
 
     // -- writing
@@ -1534,14 +1638,51 @@
       return this.reread(logbookId, postId);
     }
 
+    // a post of a logbook not read here (one posted to from another), straight from SciLog
+    async loose(logbookId, postId) {
+      const raw = await this.reader.post(postId);
+      if (raw.parentId !== logbookId || raw.deleted) throw notFound(`no post ${postId} in this logbook`);
+      return raw;
+    }
+
+    // server.py's save_to: posted to another logbook, a copy here if asked, shared if asked
+    async saveTo(target, html, tags, editDays = null, alsoIn = null, share = false) {
+      for (const lb of [target, alsoIn]) if (lb != null && !ID.test(String(lb))) throw bad("not a logbook id");
+      if (alsoIn === target) alsoIn = null;
+      this.checkWrite(target);
+      if (alsoIn) this.checkWrite(alsoIn);
+      const uploads = { ...this.uploads };
+      let post = await this.save(target, null, html, tags, null, editDays);
+      const files = new Set(((await this.reader.post(post.id)).files || []).map((f) => f.fileId).filter(Boolean));
+      if (files.size) {
+        const book = await this.reader.logbook(target);
+        const readers = Array.isArray(book.readACL) ? book.readACL : [book.ownerGroup, ...(book.accessGroups || [])].filter(Boolean);
+        for (const f of files) {
+          const acl = (await this.reader.fileSnippet(f)).readACL || [];
+          if (!readers.every((g) => acl.includes(g))) await this.reader.setReadAcl("filesnippet", f, [...new Set([...acl, ...readers])].sort());
+        }
+      }
+      let copy = null;
+      if (alsoIn) {
+        for (const [k, v] of Object.entries(uploads)) if (files.has(k)) this.uploads[k] = v;
+        copy = await this.save(alsoIn, null, html, tags, null, editDays);
+      }
+      if (share) {
+        post = await this.share(target, post.id);
+        if (copy) copy = await this.share(alsoIn, copy.id);
+      }
+      return { post, copy };
+    }
+
     async reread(logbookId, postId) {
+      if (!(logbookId in this.logbooks)) return this.record(await this.loose(logbookId, postId));
       const book = this.logbooks[logbookId];
       await this.posts(logbookId, book ? book.since : null);
       return this.logbooks[logbookId].posts[postId];
     }
 
     async share(logbookId, postId, on = true) {
-      const raw = await this.raw(logbookId, postId);
+      const raw = logbookId in this.logbooks ? await this.raw(logbookId, postId) : await this.loose(logbookId, postId);
       this.checkWrite(logbookId, raw);
       const current = await this.reader.post(postId);
       const flip = (acl) => {
@@ -1562,7 +1703,7 @@
       if (neu) { await this.reader.setReadAcl("basesnippets", postId, neu); raw.readACL = neu; }
       else if (current.readACL) raw.readACL = [...current.readACL];
       const record = this.record(raw);
-      this.logbooks[logbookId].posts[postId] = record;
+      if (logbookId in this.logbooks) this.logbooks[logbookId].posts[postId] = record;
       return record;
     }
 
@@ -1605,9 +1746,11 @@
       if ((m = p.match(/^edit\/([0-9a-f]{24})$/))) return S.forEditor(q("logbook"), m[1]);
       if (p === "tasks") return S.tasks(q("logbook"));
       if (p === "views") return S.views(q("logbook"));
+      if (p === "prefs") return S.preferences();
     } else {
       if (p === "token/set") return S.setToken(String(b.token || ""), !!(b.keep ?? true));
       if (p === "token/forget") return S.forgetToken();
+      if (p === "prefs/view") return S.rememberView(b.logbook, b.view);
       if (S.offlineMode && p !== "token/set" && p !== "write-logbook") throw forbidden(S.me().why_not);
       if (p === "access") {
         if (b.kind !== "stored") throw bad("the beamline account is only in the installed viewer and in eco");
@@ -1622,6 +1765,7 @@
       if (p === "save" && method === "POST") {
         return S.save(b.logbook, null, b.html || "", b.tags, null, b.edit_days, b.after, b.before, b.comment_on, b.reply_to);
       }
+      if (p === "save-to") return S.saveTo(b.target, b.html || "", b.tags, b.edit_days, b.also_in, !!b.share);
       if ((m = p.match(/^save\/([0-9a-f]{24})$/)) && method === "PATCH") return S.save(b.logbook, m[1], b.html || "", b.tags, b.updated);
       if ((m = p.match(/^heading\/([0-9a-f]{24})$/))) return S.setHeadingLevel(b.logbook, m[1], parseInt(b.index ?? -1, 10), b.level || "");
       if ((m = p.match(/^delete\/([0-9a-f]{24})$/))) return S.remove(b.logbook, m[1]);
@@ -1631,6 +1775,10 @@
         if (m[2] === "delete") return S.deleteTask(b.logbook, m[1]);
         if (m[2] === "move") return S.moveTask(b.logbook, m[1], b.before, b.after);
         return S.updateTask(b.logbook, m[1], b.text ?? null, b.done ?? null);
+      }
+      if (p === "view/new") return S.createView(b.logbook, b.name, b.from || null, b.read || "logbook");
+      if ((m = p.match(/^view\/([0-9a-f]{24})\/(access|first)$/))) {
+        return m[2] === "access" ? S.setViewAccess(b.logbook, m[1], b.version, b.read ?? null, b.edit ?? null) : S.makeFirst(b.logbook, m[1], b.version);
       }
       if ((m = p.match(/^view\/([0-9a-f]{24})(?:\/(delete))?$/))) {
         return m[2] ? S.removeView(b.logbook, m[1], b.version) : S.changeView(b.logbook, m[1], b.version, b.changes);

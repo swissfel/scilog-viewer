@@ -11,8 +11,8 @@ function copyText(text, what) {
   else prompt(`${what}:`, text);
 }
 
-function scilogLogbookLink(p) {
-  const lb = state.logbooks.find((l) => l.id === state.logbook.id) || state.logbook;
+function scilogLogbookLink(p, book = state.logbook) {
+  const lb = state.logbooks.find((l) => l.id === book.id) || book;
   const url = lb.url || `https://scilog.psi.ch/logbooks/${lb.id}/dashboard`;
   return `${p.title ? `“${p.title}” — ` : ""}${fullDate(p.t)} ${clock(p.t)}, ${shortName(p.author)}, in ${lb.name}: ${url}`;
 }

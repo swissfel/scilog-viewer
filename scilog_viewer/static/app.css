@@ -301,6 +301,11 @@ body.railing #rail-handle { opacity: 1; width: 16px; background: var(--accent); 
 .vw-add { width: 22em; }
 .vw-actions { display: flex; gap: 8px; margin-top: 10px; }
 .vw-delete { color: #c62828; }
+.vw-now { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin: 4px 0 8px; padding: 6px 10px; border-radius: 6px; background: var(--panel); }
+.vw-now button { margin-left: auto; font-size: .85em; }
+.vw-card.vw-current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.vw-badge.now { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.vw-show { font-size: .85em; white-space: nowrap; }
 
 /* the line between the left pane and the flow: drag to resize */
 #pane-resizer { flex: none; width: 6px; margin: 0 -3px; cursor: col-resize; z-index: 3; position: relative; touch-action: none; }
@@ -698,3 +703,29 @@ body.has-tasks #to-bottom { right: calc(var(--tasks-width, 340px) + 24px); }
 .hc-step:disabled { opacity: .35; cursor: default; }
 .hc-head .hc-title { color: var(--accent); }
 .hc-toggle.active { border-color: var(--accent); color: var(--accent); }
+
+/* "Post to …" in the editor, and where a shared post's links are shown */
+.ed-to { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border-top: 1px solid var(--line); background: var(--panel); font-size: .92em; }
+.ed-to[hidden] { display: none; }
+.ed-to-row { display: flex; align-items: center; gap: 6px; }
+.ed-to-label { color: var(--muted); min-width: 4.5em; }
+.ed-to-pick { font-weight: 600; }
+.ed-to-btn.open { border-color: var(--accent); color: var(--accent); }
+#posted-dialog { width: min(640px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); }
+.pd-body { padding: 8px 14px 14px; }
+.pd-row { margin-top: 10px; }
+.pd-label { font-weight: 600; font-size: .9em; }
+.pd-line { display: flex; gap: 6px; margin-top: 3px; }
+.pd-link { flex: 1; min-width: 0; font: inherit; font-size: .88em; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); }
+.pd-hint { color: var(--muted); font-size: .82em; margin-top: 2px; }
+
+/* who can see / change a view, a new view, the one SciLog opens first */
+.vw-access { font: inherit; font-size: .88em; padding: 2px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); max-width: 100%; }
+.vw-access-row .vw-label { min-width: 9em; }
+.vw-newform { border-color: var(--accent); }
+.vw-newform select { font: inherit; padding: 2px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); max-width: 100%; }
+.vw-newform .vw-label { min-width: 7.5em; }
+.vw-hint.plain { color: var(--muted); margin: 6px 0 0; }
+.vw-badge.first { color: #2e7d32; border-color: #2e7d32; }
+.vw-opens { color: var(--muted); }
+.vw-actions { flex-wrap: wrap; }

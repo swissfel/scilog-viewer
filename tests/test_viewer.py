@@ -427,6 +427,123 @@ def test_scilog_views_are_listed_told_apart_changed_and_deleted(tmp_path, monkey
         readonly.change_view(LB, "68baa3c80000000000000001", None, {"name": "x"})
 
 
+class _PrefReader(_ViewReader):
+    """SciLog's user-preferences as the server has them: any record, fields it does not know kept."""
+
+    def __init__(self, views, records=()):
+        super().__init__(views)
+        self.records = [dict(r) for r in records]
+
+    def me(self):
+        return {"id": "u" * 24, "username": "ann"}
+
+    def preferences(self, user_id):
+        return [json.loads(json.dumps(r)) for r in self.records if r["userId"] == user_id]
+
+    def create_preferences(self, payload):
+        self.written.append(("create_prefs", payload))
+        self.records.append(dict(payload, id="9" * 24))
+        return self.records[-1]
+
+    def update_preferences(self, pref_id, payload):
+        self.written.append(("update_prefs", pref_id, payload))
+        next(r for r in self.records if r["id"] == pref_id).update(json.loads(json.dumps(payload)))
+
+
+def test_the_view_chosen_is_kept_in_scilog_and_views_say_who_reads_them(tmp_path, monkeypatch):
+    monkeypatch.setattr("scilog_viewer.client._shared_account", lambda: None)
+    shared = dict(_view("68baa3c80000000000000001", "general", []), readACL=["unx-sf_bernina_bs"])
+    unsaid = _view("68baa3ee0000000000000002", "mine", [])
+    # writing to the logbook is off: choosing a view is no write to it
+    reader = _PrefReader([shared, unsaid], records=[{"id": "8" * 24, "userId": "someone else", "scilogViewer": {"lastView": {LB: "mine"}}}])
+    store = Store(reader, cache_dir=tmp_path / "c", config={"write_logbooks": []})
+
+    views = {v["name"]: v for v in store.views(LB)["views"]}
+    assert views["general"]["read"] == ["unx-sf_bernina_bs"] and views["mine"]["read"] is None
+
+    assert store.preferences() == {"last_view": {}}   # another user's record is not ours
+    choice = f"sv:{shared['id']}"
+    assert store.remember_view(LB, choice) == {"last_view": {LB: choice}}
+    kind, payload = reader.written[-1]
+    assert kind == "create_prefs" and payload["userId"] == "u" * 24 and payload["scilogViewer"] == {"lastView": {LB: choice}}
+    other = "a" * 24
+    store.remember_view(other, "tag:good run")
+    kind, pid, payload = reader.written[-1]
+    assert kind == "update_prefs" and pid == "9" * 24
+    assert payload == {"scilogViewer": {"lastView": {LB: choice, other: "tag:good run"}}}  # one logbook's choice keeps the others'
+    assert store.preferences() == {"last_view": {LB: choice, other: "tag:good run"}}
+
+    n = len(reader.written)
+    store.remember_view(LB, choice)   # unchanged: nothing written
+    assert len(reader.written) == n
+    for bad in ["sv:../x", "tag:", "anything", None, "tag:a\nb"]:
+        with pytest.raises(ValueError):
+            store.remember_view(LB, bad)
+    with pytest.raises(ValueError):
+        store.remember_view("../x", "all")
+
+
+class _AccessReader(_ViewReader):
+    def logbook(self, logbook_id):
+        return {"ownerGroup": "p1", "readACL": ["p1", "unx-r"], "updateACL": ["p1"], "location": "c" * 24}
+
+    def create_view(self, payload):
+        self.written.append(("create_view", payload))
+        made = dict(json.loads(json.dumps(payload)), id="68baa3ff0000000000000009")
+        self.stored[made["id"]] = made
+        return made
+
+
+def test_who_can_see_and_change_a_view_a_new_view_and_the_one_scilog_opens_first(tmp_path, monkeypatch):
+    monkeypatch.setattr("scilog_viewer.client._shared_account", lambda: None)
+    old = dict(_view("68baa3c80000000000000001", "general", []), readACL=["p1", "unx-r"])
+    new = dict(_view("68baa3ee0000000000000002", "mine", ["a" * 24]), readACL=["p1"])
+    there = _view("68baa3ee0000000000000003", "beamline", [], parent="c" * 24)   # the location's
+    reader = _AccessReader([there, new, old])
+    store = Store(reader, cache_dir=tmp_path / "c", config={"write_logbooks": [LB]})
+
+    listed = store.views(LB)
+    # SciLog's order: the logbook's own oldest first (the one its page opens), the location's after
+    assert [v["name"] for v in listed["views"]] == ["general", "mine", "beamline"]
+    assert listed["access"] == {"me": "ann@psi.ch", "logbook_read": ["p1", "unx-r"], "logbook_edit": ["p1"], "everyone": "any-authenticated-user"}
+
+    v = store.set_view_access(LB, new["id"], listed["views"][1]["version"], read="me")
+    assert reader.written[-1] == ("update_view", new["id"], {"readACL": ["ann@psi.ch"]}) and v["read"] == ["ann@psi.ch"]
+    store.set_view_access(LB, new["id"], None, read="everyone", edit="logbook")
+    assert reader.written[-1][2] == {"readACL": ["any-authenticated-user", "p1", "unx-r"], "updateACL": ["p1"]}
+    for bad in [{}, {"read": "all"}, {"edit": "everyone"}]:
+        with pytest.raises(ValueError):
+            store.set_view_access(LB, new["id"], None, **bad)
+
+    made = store.create_view(LB, " Overnight ", from_view=new["id"], read="me")
+    kind, payload = reader.written[-1]
+    assert kind == "create_view" and payload["name"] == "Overnight" and payload["parentId"] == LB and payload["readACL"] == ["ann@psi.ch"]
+    assert payload["configuration"]["widgetConfig"] == new["configuration"]["widgetConfig"] and made["id"] == "68baa3ff0000000000000009"
+    store.create_view(LB, "Fresh")
+    payload = reader.written[-1][1]
+    assert "readACL" not in payload   # left to SciLog: the logbook's readers and the creator
+    assert [w["config"]["general"]["type"] for w in payload["configuration"]["widgetConfig"]] == ["tasks", "logbook"]
+    assert payload["configuration"]["widgetConfig"][1]["config"]["filter"]["targetId"] == LB
+    with pytest.raises(ValueError):
+        store.create_view(LB, "  ")
+
+    # "mine" goes where SciLog's page opens: it and "general" trade names and panels
+    mine_cfg = json.loads(json.dumps(reader.stored[new["id"]]["configuration"]))
+    out = store.make_first(LB, new["id"], None)
+    assert out == {"first": old["id"], "moved": new["id"]}
+    assert reader.stored[old["id"]]["name"] == "mine" and reader.stored[old["id"]]["configuration"] == mine_cfg
+    assert reader.stored[new["id"]]["name"] == "general"
+    assert reader.stored[old["id"]]["readACL"] == ["p1", "unx-r"]   # who can see it stays with the place
+    with pytest.raises(ValueError, match="already"):
+        store.make_first(LB, old["id"], None)
+
+    readonly = Store(_AccessReader([old]), cache_dir=tmp_path / "r", config={"write_logbooks": []})
+    with pytest.raises(PermissionError):
+        readonly.set_view_access(LB, old["id"], None, read="me")
+    with pytest.raises(PermissionError):
+        readonly.create_view(LB, "x")
+
+
 class _Threads(_Writer):
     """Posts with SciLog's order, a comment, a reply quoting another post, and comments arriving later."""
 
@@ -520,6 +637,89 @@ def test_sharing_with_everyone_logged_in_covers_files_and_comments_first(tmp_pat
     # someone else's post: SciLog would refuse, so does the viewer
     with pytest.raises(PermissionError):
         store.share(LB, reader.B, True)
+
+
+OTHER = "0be4" * 6
+
+
+class _Elsewhere(_Writer):
+    """Two logbooks with different readers; posts and files as SciLog keeps them."""
+
+    def __init__(self):
+        super().__init__()
+        self.read = []      # which logbooks' posts were read
+        self.files = {}
+        self.n = 0
+
+    def logbook(self, logbook_id):
+        return {"ownerGroup": "p1", "accessGroups": ["p1"]} if logbook_id == LB else {"readACL": ["p2", "unx-b"]}
+
+    def posts(self, logbook, updated_after=None, children=False):
+        self.read.append(logbook)
+        return [r for r in self.rows if r["parentId"] == logbook and (not updated_after or r["updatedAt"] > updated_after)]
+
+    def newest_posts(self, logbook, n, before=None, children=False):
+        self.read.append(logbook)
+        return [r for r in self.rows if r["parentId"] == logbook][-n:]
+
+    def upload_file(self, data, filename, content_type, fields):
+        self.files["e" * 24] = {"readACL": [fields["ownerGroup"], *fields["accessGroups"]]}
+        return super().upload_file(data, filename, content_type, fields)
+
+    def create_post(self, payload):
+        self.written.append(("create", payload))
+        self.n += 1
+        row = self.row(f"{self.n:024x}", f"2026-11-06T08:00:0{self.n}Z", payload["textcontent"])
+        row.update(parentId=payload["parentId"], files=payload["files"], tags=payload["tags"], updateACL=["p1"],
+                   readACL=list(self.logbook(payload["parentId"]).get("readACL") or ["p1"]))
+        self.rows.append(row)
+        return row
+
+    def post(self, post_id):
+        return json.loads(json.dumps(next(r for r in self.rows if r["id"] == post_id)))
+
+    def file_snippet(self, file_id):
+        return dict(self.files[file_id])
+
+    def set_read_acl(self, kind, i, acl):
+        self.written.append(("acl", kind, i, acl))
+        if kind == "filesnippet":
+            self.files[i]["readACL"] = acl
+        else:
+            next(r for r in self.rows if r["id"] == i)["readACL"] = acl
+
+
+def test_a_post_goes_to_another_logbook_with_a_copy_here_and_shared(tmp_path, monkeypatch):
+    monkeypatch.setattr("scilog_viewer.client._shared_account", lambda: None)
+    reader = _Elsewhere()
+    store = Store(reader, cache_dir=tmp_path / "files", config={"write_logbooks": [LB, OTHER]})
+    store.posts(LB)                                   # the logbook open in the page
+    store.upload(LB, None, "a.png", b"png", "image/png")
+    html = f'<p>for both</p><figure class="image"><img src="img/{"e" * 24}"></figure>'
+
+    out = store.save_to(OTHER, html, ["x"], 30, also_in=LB, share=True)
+    made = [w[1] for w in reader.written if w[0] == "create"]
+    assert [m["parentId"] for m in made] == [OTHER, LB]
+    assert all(m["files"] and m["files"][0]["fileId"] == "e" * 24 and m["tags"] == ["x"] and m["expiresAt"] for m in made)
+    acl = [w for w in reader.written if w[0] == "acl"]
+    # the picture, uploaded with this logbook's groups, is made readable by the other's readers first
+    assert acl[0][1:3] == ("filesnippet", "e" * 24) and {"p1", "p2", "unx-b"} <= set(acl[0][3])
+    assert out["post"]["shared"] and out["copy"]["shared"] and out["post"]["id"] != out["copy"]["id"]
+    assert OTHER not in reader.read                   # the other logbook is not read for it
+    assert out["copy"]["id"] in store.logbooks[LB]["posts"]
+
+    # only where writing is switched on, and nothing is posted when it is not
+    n = len(reader.written)
+    shut = Store(reader, cache_dir=tmp_path / "f2", config={"write_logbooks": [LB]})
+    with pytest.raises(PermissionError, match="not switched on"):
+        shut.save_to(OTHER, html, [], None, also_in=LB)
+    assert len(reader.written) == n
+    with pytest.raises(ValueError):
+        store.save_to("../x", html, [])
+
+    # to the open logbook itself, shared: one post, no copy
+    out = store.save_to(LB, "<p>here</p>", [], None, also_in=LB, share=True)
+    assert out["copy"] is None and out["post"]["shared"] and reader.written[-1][0] == "acl"
 
 
 def test_deleting_needs_a_delete_group_and_takes_the_post_off_the_page(tmp_path, monkeypatch):

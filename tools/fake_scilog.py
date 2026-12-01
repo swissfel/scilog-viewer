@@ -30,6 +30,7 @@ from scilog_viewer import demo  # noqa: E402
 
 EMAIL = "demo@example.org"
 ROLES = ["p00000", "any-authenticated-user"]
+USER_ID = "6370ea8100000000000000aa"
 
 
 def now():
@@ -62,10 +63,11 @@ class Data:
         for fid, f in (made.get("files") or {}).items():
             self.files[fid] = {"id": fid, "name": f.get("name"), "type": f.get("type") or "image/png",
                                "path": f.get("path"), "data": None, "readACL": list(self.book.get("readACL") or [])}
+        self.prefs = {}
         self.views = {}
         vid = new_id()
         self.views[vid] = {"id": vid, "name": "Beamtime overview", "description": "made up", "parentId": self.book["id"],
-                           "ownerGroup": "p00000", "configuration": {"widgetConfig": [
+                           "ownerGroup": "p00000", "readACL": ["p00000"], "configuration": {"widgetConfig": [
                                {"x": 0, "y": 0, "cols": 6, "rows": 4, "config": {"general": {"type": "logbook", "title": "Logbook"},
                                                                                 "filter": {"targetId": self.book["id"], "tags": []}}}]}}
 
@@ -157,7 +159,26 @@ class Base(tornado.web.RequestHandler):
 
 class Me(Base):
     def get(self):
-        self.send({"email": EMAIL, "roles": ROLES})
+        self.send({"id": USER_ID, "email": EMAIL, "roles": ROLES})
+
+
+class Preferences(Base):
+    """SciLog's user-preferences: as there, any record for any user, fields it does not know kept."""
+
+    def get(self, pid=None):
+        if pid:
+            return self.send(self.data.prefs[pid])
+        self.send(query(self.data.prefs.values(), self.filt()))
+
+    def post(self, pid=None):
+        doc = {"id": new_id(), **self.body()}
+        self.data.prefs[doc["id"]] = doc
+        self.send(doc)
+
+    def patch(self, pid):
+        self.data.prefs[pid].update(self.body())
+        self.set_status(204)
+        self.finish()
 
 
 class Locations(Base):
@@ -321,6 +342,7 @@ def app(where=None, token=None, cors=True, page_csp=False):
         (rf"/api/v1/filesnippet/{id_}(/files)?", FileSnippet),
         (r"/api/v1/tasks/?" + f"{id_}?", Tasks),
         (r"/api/v1/views/?" + f"{id_}?", Views),
+        (r"/api/v1/user-preferences/?" + f"{id_}?", Preferences),
     ], data=data, token=token, cors=cors, page_csp=page_csp), token
 
 

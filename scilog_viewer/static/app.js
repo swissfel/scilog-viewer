@@ -5,6 +5,7 @@
 const $ = (sel) => document.querySelector(sel);
 const state = { logbooks: [], logbook: null, posts: [], all: [], byId: new Map(), since: null, poll: null, results: [], active: -1,
                 me: {}, view: "all", only: null,
+                scilogViews: null, // SciLog's views of this logbook (views.js), null until read
                 from: null,        // the oldest post read so far: where the next piece carries on
                 whole: true,       // is the logbook read down to its first post?
                 reading: false };  // ... and if not, is the rest still coming?
@@ -278,12 +279,55 @@ function setThumbs(on) {
 
 // -- views: which posts are shown ---------------------------------------------------------
 
+// The view menu offers the viewer's own filters (all, mine, one tag) and SciLog's views
+// ("sv:<id>"). A SciLog view is applied as its logbook panel filters: the posts with one of
+// its tags, without its hidden tags. The other logbooks such a panel shows are not read here.
 function viewFilter() {
   const v = state.view, only = state.only, me = state.me.email;
+  const sv = v.startsWith("sv:") ? scilogViewTest(v.slice(3)) : null;
   return (p) => only ? p.id === only
+    : sv ? sv(p)
     : v === "mine" ? p.author === me
     : v.startsWith("tag:") ? p.tags.includes(v.slice(4))
     : true;
+}
+
+function scilogView(id) { return (state.scilogViews || []).find((x) => x.id === id) || null; }
+
+// the panel of a SciLog view that shows posts: its first logbook panel
+function viewPanel(view) { return view?.panels.find((p) => p.type === "logbook") || null; }
+
+function scilogViewTest(id) {
+  const panel = viewPanel(scilogView(id));
+  if (!panel) return () => true;
+  const only = panel.tags, hide = panel.excludeTags;
+  return (p) => (!only.length || p.tags.some((t) => only.includes(t))) && !p.tags.some((t) => hide.includes(t));
+}
+
+// what the menu says for a choice, in words: "All posts", "# setup", "SciLog view “general”"
+function viewLabel(choice = state.view) {
+  if (choice === "all") return "All posts";
+  if (choice === "mine") return "My posts";
+  if (choice.startsWith("tag:")) return `# ${choice.slice(4)}`;
+  const v = choice.startsWith("sv:") && scilogView(choice.slice(3));
+  return v ? `SciLog view “${v.name}”` : "SciLog view";
+}
+
+// SciLog's views, read once per logbook opened (and again when the views dialog changed them)
+async function loadScilogViews(id) {
+  let views = [];
+  try { views = (await api(`/api/views?logbook=${id}`)).views; } catch (e) { /* offline, demo: none */ }
+  if (state.logbook?.id !== id) return;
+  setScilogViews(views);
+}
+
+function setScilogViews(views) {
+  state.scilogViews = views;
+  const before = state.view;
+  fillViews();
+  if (state.view.startsWith("sv:") || before !== state.view) {
+    applyView(); prepareSearch(); renderFlow(); renderOutline(); holdBottom(); setStatus();
+  }
 }
 
 function applyView() {
@@ -299,16 +343,45 @@ function fillViews() {
     el("option", { value: "all", text: `All posts (${state.all.length})` }),
     el("option", { value: "mine", text: `My posts (${state.all.filter((p) => p.author === state.me.email).length})` }),
     ...tags.map(([t, n]) => el("option", { value: `tag:${t}`, text: `# ${t} (${n})` })),
+    scilogViewOptions(),
     el("option", { value: "__views", text: "⚙ SciLog views …" }));
   if (![...select.options].some((o) => o.value === state.view)) state.view = "all";
   select.value = state.view;
+  select.title = `Showing: ${viewLabel()}`;
   select.hidden = false;
   $("#views-button").hidden = false;
 }
 
+// SciLog's views in the menu; while they are being read, a chosen one keeps its place
+function scilogViewOptions() {
+  if (state.scilogViews === null) {
+    return state.view.startsWith("sv:") ? el("option", { value: state.view, text: "SciLog view (reading …)" }) : null;
+  }
+  if (!state.scilogViews.length) return null;
+  const names = new Map();
+  for (const v of state.scilogViews) names.set(v.name, (names.get(v.name) || 0) + 1);
+  return el("optgroup", { label: "SciLog views" }, ...state.scilogViews.map((v) => {
+    const test = scilogViewTest(v.id), n = state.all.filter(test).length;
+    const others = viewPanel(v)?.logbooks.length || 0;
+    const when = names.get(v.name) > 1 && v.created ? ` · ${shortDate(v.created)}` : "";
+    return el("option", { value: `sv:${v.id}`, text: `${v.name}${when} (${n}${others ? `, +${others} logbook${others > 1 ? "s" : ""} not shown` : ""})` });
+  }));
+}
+
+// the choice is kept in SciLog (its user-preferences: the same on every computer and in the
+// app) and in this browser, for when SciLog cannot be asked
+function rememberView(view) {
+  storageSet(`eco-scilog-view:${state.logbook.id}`, view);
+  writeApi("/api/prefs/view", "POST", { logbook: state.logbook.id, view })
+    .catch((e) => console.warn("the view chosen is kept in this browser only:", e.message));
+}
+
 function setView(view) {
   state.view = view;
-  storageSet(`eco-scilog-view:${state.logbook.id}`, view);
+  $("#view").title = `Showing: ${viewLabel()}`;
+  rememberView(view);
+  const others = view.startsWith("sv:") ? viewPanel(scilogView(view.slice(3)))?.logbooks.length || 0 : 0;
+  if (others) toast(`In SciLog this view also shows ${others} other logbook${others > 1 ? "s" : ""}; here only this one's posts`);
   applyView();
   prepareSearch();
   renderFlow();
@@ -926,6 +999,8 @@ async function openLogbook(id, postId, only = false) {
   $("#flow").replaceChildren(el("p", { class: "hint", text: "Reading the newest posts from SciLog ..." }));
   clearInterval(state.poll);
   headCache.clear();   // the headings held for the panes belong to the logbook being left
+  state.scilogViews = null;
+  const prefs = api("/api/prefs").catch(() => null);  // the view chosen last, as SciLog keeps it
   try {
     // the end of the logbook first; the rest follows below, while it is being read
     const data = await api(`/api/posts?logbook=${id}&newest=${FIRST}`);
@@ -939,7 +1014,10 @@ async function openLogbook(id, postId, only = false) {
     return;
   }
   state.byId = new Map(state.all.map((p) => [p.id, p]));
-  state.view = storageGet(`eco-scilog-view:${id}`) || "all";
+  // (SciLog slow to say: the copy in this browser, rather than a logbook kept waiting)
+  const kept = (await Promise.race([prefs, new Promise((ok) => setTimeout(ok, 3000, null))]))?.last_view?.[id];
+  if (kept) storageSet(`eco-scilog-view:${id}`, kept);
+  state.view = kept || storageGet(`eco-scilog-view:${id}`) || "all";
   state.only = only && postId ? postId : null;
   fillViews();
   applyView();
@@ -954,6 +1032,7 @@ async function openLogbook(id, postId, only = false) {
   updateWriteUi();
   preloadEditor();
   loadTasks(true);
+  loadScilogViews(id);
   if (!narrow() && storageGet("eco-scilog-tasks") === "open") openTasks(true);
   $("#only-banner").hidden = true;
   if (state.only) showOnly(postId);

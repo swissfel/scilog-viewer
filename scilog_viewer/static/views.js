@@ -4,6 +4,10 @@
 // (what differs between views of the same name), and can be renamed,
 // changed (panel titles, tags, the other logbooks a panel shows) or deleted.
 // The server keeps a copy of every view before it changes or deletes it.
+// The view being shown comes first, then SciLog's order (the first of those is the one SciLog's
+// page opens); any view can be shown from here (app.js applies it). Who can see and who can
+// change each view is set from a menu on it; a new view is made from SciLog's default layout
+// or as a copy of another; and any view can be made the one SciLog opens first.
 "use strict";
 
 async function openViewsDialog() {
@@ -13,6 +17,7 @@ async function openViewsDialog() {
   const note = el("div", { class: "ed-foot vw-note" });
   dialog.append(
     el("div", { class: "ed-head" }, el("strong", { text: `SciLog views of ${state.logbook.name}` }), el("span", { class: "spacer" }),
+      el("button", { class: "vw-new-btn", title: "A new view: SciLog's default layout or a copy of one of these", onclick: () => newViewForm(list) }, "＋ New view"),
       el("button", { title: "Close", onclick: () => dialog.close() }, "✕")),
     list, note);
   dialog.addEventListener("close", () => dialog.remove());
@@ -32,16 +37,49 @@ async function loadViews(list, note) {
     ? el("span", { text: "Changes apply in SciLog for everyone who uses this logbook. A copy of each view is kept on this computer before it is changed or deleted." })
     : el("span", {}, "Read only: writing to this logbook is off. ", el("button", { onclick: () => askToAllowWriting().then(() => loadViews(list, note)) }, "✎ Allow writing here")));
   viewsState.views = data.views;
-  if (!data.views.length) { list.replaceChildren(el("p", { class: "hint", text: "SciLog has no views for this logbook." })); return; }
+  viewsState.data = data;
+  setScilogViews(data.views);   // the menu and the flow follow what was changed here
+  const current = state.view.startsWith("sv:") ? state.view.slice(3) : null;
+  const bar = el("div", { class: "vw-now" }, el("span", { class: "vw-label", text: "Showing now:" }), el("strong", { text: viewLabel() }),
+    current ? null : el("span", { class: "vw-none", text: " — the viewer's own filter, not one of SciLog's views" }),
+    current ? el("button", { onclick: () => { chooseView("all"); } }, "Show all posts instead") : null);
+  const first = data.views[0]?.on === "logbook" ? data.views[0] : null;   // the one SciLog's page opens
+  if (first) bar.append(el("span", { class: "vw-opens" }, "· SciLog's page opens ", el("strong", { text: `“${first.name}”` }), " first"));
+  if (!data.views.length) { list.replaceChildren(bar, el("p", { class: "hint", text: "SciLog has no views for this logbook." })); return; }
   const byName = new Map();
   for (const v of data.views) byName.set(v.name, [...(byName.get(v.name) || []), v]);
   const names = new Map(data.logbooks.map((l) => [l.id, l.name]));
   const frag = document.createDocumentFragment();
   frag.append(el("p", { class: "vw-intro", text: `${data.views.length} views` +
     ([...byName.values()].some((g) => g.length > 1) ? `; ${[...byName.values()].filter((g) => g.length > 1).length} names are used more than once` : "") +
-    ". Oldest first." }));
-  for (const v of data.views) frag.append(viewCard(v, byName.get(v.name).filter((o) => o.id !== v.id), data, names, () => loadViews(list, note)));
-  list.replaceChildren(frag);
+    (current ? ". The one shown now first, then in SciLog's order." : ", in SciLog's order: this logbook's own, then the location's, oldest first.") }));
+  const ordered = [...data.views.filter((v) => v.id === current), ...data.views.filter((v) => v.id !== current)];
+  for (const v of ordered) frag.append(viewCard(v, byName.get(v.name).filter((o) => o.id !== v.id), data, names, () => loadViews(list, note), v === first));
+  list.replaceChildren(bar, frag);
+}
+
+// show a view in the flow (and keep the choice), and mark it here
+function chooseView(choice) {
+  const select = $("#view");
+  select.value = choice;
+  if (select.value !== choice) return;   // not in the menu (e.g. a view just deleted)
+  setView(choice);
+  viewsState.reload?.();
+}
+
+const isMe = (g) => g === state.me.email || g === shortName(state.me.email);
+
+// who can read a view: SciLog's read list when it gives one, else what follows from where it hangs
+function visibleTo(v) {
+  if (v.read && v.read.length) {
+    if (v.read.length === 1 && isMe(v.read[0])) return { text: "visible to you only", title: "SciLog's read list for this view: you alone" };
+    if (v.read.includes("any-authenticated-user")) return { text: "visible to everyone logged in", title: `SciLog's read list for this view: ${v.read.join(", ")}` };
+    return { text: `visible to ${v.read.join(", ")}`, title: `SciLog's read list for this view (readACL): ${v.read.join(", ")}` +
+      (v.personal ? ". Though called personal, it is not private." : "") };
+  }
+  return v.on === "logbook"
+    ? { text: "visible to this logbook's readers", title: "SciLog gives no read list for this view (an older one" + (v.owner ? `, owner ${v.owner}` : "") + "); it belongs to this logbook, so whoever can read the logbook can see it" }
+    : { text: "visible to the whole location", title: "SciLog gives no read list for this view; it belongs to the location, so everyone who can read the location can see it" };
 }
 
 function made(v) { return v.created ? `${fullDate(v.created)} ${clock(v.created)}` : "?"; }
@@ -70,7 +108,105 @@ function viewDifferences(v, other, names) {
   return out;
 }
 
-function viewCard(v, sameName, data, names, reload) {
+// which choice of the "who can see / change it" menus a view's lists are, or null
+function accessChoice(list, data, kind) {
+  if (!list) return null;
+  const a = data.access || {}, same = (x, y) => x && x.length === y.length && x.every((g) => y.includes(g));
+  if (list.length === 1 && isMe(list[0])) return "me";
+  if (kind === "read" && list.includes(a.everyone)) return "everyone";
+  if (same(kind === "read" ? a.logbook_read : a.logbook_edit, list)) return "logbook";
+  return null;
+}
+
+// the two menus: who can see it, who can change it
+function accessRows(v, data, reload) {
+  const a = data.access || {};
+  const groups = (l) => (l || []).join(", ") || "?";
+  const menus = [
+    ["read", "Who can see it:", v.read, [["me", "Only me"], ["logbook", `This logbook's readers (${groups(a.logbook_read)})`],
+      ["everyone", "Everyone logged in to SciLog (any PSI account)"]],
+     "SciLog allows this to whoever may change the view"],
+    ["edit", "Who can change it:", v.edit, [["me", "Only me"], ["logbook", `This logbook's writers (${groups(a.logbook_edit)})`]],
+     "SciLog allows this only to the view's admin groups"],
+  ];
+  return menus.map(([kind, label, list, options, rule]) => {
+    const now = accessChoice(list, data, kind);
+    const select = el("select", { class: "vw-access", "data-kind": kind, title: `${rule}. Now: ${list ? list.join(", ") : "not set (an older view: SciLog decides by where it belongs)"}` },
+      now ? null : el("option", { value: "", text: list ? `As set now: ${groups(list)}`
+        : kind === "read" ? "Not set (older view): whoever can read the logbook" : "Not given by SciLog: as for the logbook" }),
+      ...options.map(([value, text]) => el("option", { value, text })));
+    select.value = now || "";
+    if (!data.can_edit) select.disabled = true;
+    select.onchange = async () => {
+      const choice = select.value, text = options.find((o) => o[0] === choice)?.[1];
+      if (!choice || !confirm(`${kind === "read" ? "Who can see" : "Who can change"} the view "${v.name}" in SciLog: ${text}?` +
+          (kind === "read" && choice === "me" ? "\n\nOthers will no longer see it in SciLog's page." : "") +
+          "\n\nA copy of the view is kept on this computer first.")) { select.value = now || ""; return; }
+      try {
+        await writeApi(`/api/view/${v.id}/access`, "POST", { logbook: state.logbook.id, version: v.version, [kind]: choice });
+        toast(`"${v.name}": ${kind === "read" ? "who can see it" : "who can change it"} changed in SciLog`);
+        reload();
+      } catch (e) { toast(`Not changed: ${e.message}`); select.value = now || ""; }
+    };
+    return el("div", { class: "vw-row vw-access-row" }, el("span", { class: "vw-label", text: label }), select);
+  });
+}
+
+// "＋ New view": a name, what it starts from, who can see it
+function newViewForm(list) {
+  const data = viewsState.data;
+  if (!data) return;
+  if (!data.can_edit) { allowThenReload(); return; }
+  list.querySelector(".vw-newform")?.remove();
+  const name = el("input", { class: "vw-name", placeholder: "Name of the new view", value: "" });
+  const from = el("select", {}, el("option", { value: "", text: "SciLog's default layout (tasks beside the logbook)" }),
+    ...data.views.map((v) => el("option", { value: v.id, text: `a copy of “${v.name}” (${made(v)})` })));
+  const read = el("select", {}, el("option", { value: "logbook", text: "This logbook's readers" }), el("option", { value: "me", text: "Only me" }),
+    el("option", { value: "everyone", text: "Everyone logged in to SciLog" }));
+  const form = el("section", { class: "vw-card vw-newform" },
+    el("div", { class: "vw-row" }, el("span", { class: "vw-label", text: "New view:" }), name),
+    el("div", { class: "vw-row" }, el("span", { class: "vw-label", text: "Start from:" }), from),
+    el("div", { class: "vw-row" }, el("span", { class: "vw-label", text: "Who can see it:" }), read),
+    el("p", { class: "vw-hint plain", text: "SciLog's page lists a new view last; “⤒ Make SciLog open this first” puts it on top." }),
+    el("div", { class: "vw-actions" }, el("button", { onclick: () => form.remove() }, "Cancel"), el("span", { class: "spacer" }),
+      el("button", { class: "primary", onclick: async () => {
+        try {
+          const made = await writeApi("/api/view/new", "POST", { logbook: state.logbook.id, name: name.value, from: from.value || null, read: read.value });
+          toast(`View "${made.name}" made in SciLog`);
+          viewsState.reload?.();
+        } catch (e) { toast(`Not made: ${e.message}`); }
+      } }, "Make view")));
+  list.prepend(form);
+  name.focus();
+}
+
+// a copy of a view under a new name (SciLog lists it last)
+async function copyView(v) {
+  const name = prompt(`Name of the copy of "${v.name}":`, `${v.name} (copy)`);
+  if (!name) return;
+  try {
+    await writeApi("/api/view/new", "POST", { logbook: state.logbook.id, name, from: v.id, read: accessChoice(v.read, viewsState.data, "read") || "logbook" });
+    toast(`Copy "${name}" made in SciLog`);
+    viewsState.reload?.();
+  } catch (e) { toast(`Not copied: ${e.message}`); }
+}
+
+// SciLog's page opens a logbook's oldest view: this one trades places (name, panels) with it
+async function makeFirst(v, first) {
+  if (!confirm(`Make SciLog's page open "${v.name}" first?\n\nSciLog opens the oldest view of a logbook, so "${v.name}" and "${first.name}" ` +
+      `trade their names and panels. Who can see and change them stays with their places: the first place is ${visibleTo(first).text}.` +
+      "\n\nCopies of both are kept on this computer first.")) return;
+  try {
+    const r = await writeApi(`/api/view/${v.id}/first`, "POST", { logbook: state.logbook.id, version: v.version });
+    // the view chosen here follows its panels to their new place
+    if (state.view === `sv:${r.moved}`) { state.view = `sv:${r.first}`; rememberView(state.view); }
+    else if (state.view === `sv:${r.first}`) { state.view = `sv:${r.moved}`; rememberView(state.view); }
+    toast(`SciLog's page now opens "${v.name}" first`);
+    viewsState.reload?.();
+  } catch (e) { toast(`Not changed: ${e.message}`); }
+}
+
+function viewCard(v, sameName, data, names, reload, opensFirst = false) {
   const editable = data.can_edit;
   const changes = { panels: new Map() };
   const save = el("button", { class: "primary", disabled: "" }, "Save changes");
@@ -81,14 +217,24 @@ function viewCard(v, sameName, data, names, reload) {
   if (!editable) nameInput.setAttribute("readonly", "");
   nameInput.oninput = () => { changes.name = nameInput.value; dirty(); };
 
+  const isCurrent = state.view === `sv:${v.id}`;
+  const seen = visibleTo(v);
   const badges = el("span", { class: "vw-badges" },
+    isCurrent ? el("span", { class: "vw-badge now", text: "shown now" }) : null,
+    opensFirst ? el("span", { class: "vw-badge first", text: "SciLog opens this first", title: "SciLog's page opens a logbook's oldest view" }) : null,
+    el("span", { class: "vw-badge seen", text: seen.text, title: seen.title }),
     el("span", { class: "vw-badge", text: `made ${made(v)}`, title: `id ${v.id}` }),
     el("span", { class: "vw-badge", text: v.on === "logbook" ? "this logbook" : "the whole location" }),
     v.owner ? el("span", { class: "vw-badge", text: `owner ${v.owner}` }) : null,
-    v.personal ? el("span", { class: "vw-badge", text: "personal", title: "SciLog makes one of these per person; the name says whose" }) : null,
+    v.personal ? el("span", { class: "vw-badge", text: "personal", title: "SciLog's page keeps layout changes in a view called <user>_personal. The name need not say whose (see owner), and it is not private." }) : null,
     sameName.length ? el("span", { class: "vw-badge warn", text: `name used ${sameName.length + 1}×` }) : null);
 
-  const card = el("section", { class: `vw-card${sameName.length ? " vw-dup" : ""}`, id: `vw-${v.id}` }, el("div", { class: "vw-head" }, nameInput, badges));
+  const show = el("button", isCurrent ? { class: "vw-show", disabled: "", title: "This view is shown now" }
+    : { class: "vw-show", title: "Show the posts of this view (its tags) in the flow; remembered in SciLog for the next time", onclick: () => chooseView(`sv:${v.id}`) },
+  isCurrent ? "✓ Shown" : "Show this view");
+  const card = el("section", { class: `vw-card${sameName.length ? " vw-dup" : ""}${isCurrent ? " vw-current" : ""}`, id: `vw-${v.id}` },
+    el("div", { class: "vw-head" }, nameInput, badges, el("span", { class: "spacer" }), show),
+    ...accessRows(v, data, reload));
 
   for (const other of sameName) {
     const diff = viewDifferences(v, other, names);
@@ -161,7 +307,13 @@ function viewCard(v, sameName, data, names, reload) {
       try { await writeApi(`/api/view/${v.id}/delete`, "POST", { logbook: state.logbook.id, version: v.version }); toast(`View "${v.name}" deleted`); reload(); }
       catch (e) { toast(`Not deleted: ${e.message}`); }
     } }, "Delete …");
-    card.append(el("div", { class: "vw-actions" }, del, el("span", { class: "spacer" }), save));
+    const first = (viewsState.data?.views || [])[0];
+    card.append(el("div", { class: "vw-actions" }, del,
+      el("button", { title: "A new view with these panels and layout, under another name", onclick: () => copyView(v) }, "⧉ Copy as new view"),
+      !opensFirst && v.on === "logbook" && first?.on === "logbook"
+        ? el("button", { class: "vw-first", title: "SciLog's page opens a logbook's oldest view: this one takes its place", onclick: () => makeFirst(v, first) }, "⤒ Make SciLog open this first")
+        : null,
+      el("span", { class: "spacer" }), save));
   }
   return card;
 }

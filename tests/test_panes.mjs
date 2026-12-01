@@ -39,6 +39,8 @@ async function fakeFetch(url) {
   if (u.pathname === "/api/logbooks") return json({ logbooks: [{ id: "L1", name: "One" }, { id: "L2", name: "Two" }] });
   if (u.pathname === "/api/tasks") return json({ tasks: [] });
   if (u.pathname === "/api/views") return json({ views: [] });
+  if (u.pathname === "/api/prefs") return json({ last_view: {} });
+  if (u.pathname === "/api/prefs/view") return json({ last_view: {} });
   if (u.pathname === "/api/posts") {
     if (q.get("since")) return json({ posts: [], removed: [], since: "now" });
     const n = parseInt(q.get("newest") || "0", 10);

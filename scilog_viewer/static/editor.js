@@ -170,6 +170,37 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
   const area = el("div", { class: "ed-area" }, el("p", { class: "hint" }, el("span", { class: "spinner", "aria-hidden": "true" }), " Loading the editor …"));
   const saveButton = el("button", { class: "primary", title: "Save to SciLog (Ctrl+Enter)" }, postId ? "Save changes" : comment ? "Comment" : reply ? "Reply" : "Post");
   const attach = el("input", { type: "file", multiple: "", hidden: "" });
+  // "Post to …": a new post (not a comment, reply or insertion) sent to another logbook,
+  // with a copy here if wanted, and shared with everyone logged in if wanted
+  const dest = { open: false, target: logbook, copy: true, share: false };
+  const canPostTo = !postId && !comment && !reply && !near && !isComment;
+  const toPanel = el("div", { class: "ed-to", hidden: "" });
+  const toButton = canPostTo ? el("button", { class: "ed-to-btn", title: "Post to another logbook, keep a copy here, share it with everyone",
+    onclick: () => { dest.open = !dest.open; drawPostTo(); } }, "Post to … ▾") : null;
+  const lbName = (id) => (state.logbooks.find((l) => l.id === id) || {}).name || (id === logbook ? logbookName : id);
+  function drawPostTo() {
+    toPanel.hidden = !dest.open;
+    toButton?.classList.toggle("open", dest.open);
+    const elsewhere = dest.open && dest.target !== logbook;
+    saveButton.textContent = elsewhere ? `Post to ${lbName(dest.target)}` : "Post";
+    if (!dest.open) return;
+    const pick = el("button", { class: "ed-to-pick", title: "Choose the logbook", onclick: (ev) => choose(ev.currentTarget, {
+      placeholder: "Logbook name, pgroup or location",
+      items: () => state.logbooks.map((l) => ({ value: l.id, label: (l.name || l.id) + (l.id === logbook ? " (this one)" : ""),
+        meta: [l.pgroup, l.location, mayWriteTo(l.id) ? "" : "writing not on yet: asked when posting"].filter(Boolean).join(" · ") })),
+      pick: (id) => { dest.target = id; drawPostTo(); },
+    }) }, `${lbName(dest.target)} ▾`);
+    const copy = el("input", { type: "checkbox", ...(dest.copy ? { checked: "" } : {}), ...(elsewhere ? {} : { disabled: "" }) });
+    copy.onchange = () => { dest.copy = copy.checked; };
+    const share = el("input", { type: "checkbox", ...(dest.share ? { checked: "" } : {}) });
+    share.onchange = () => { dest.share = share.checked; };
+    toPanel.replaceChildren(
+      el("div", { class: "ed-to-row" }, el("span", { class: "ed-to-label", text: "Post to:" }), pick),
+      el("label", { class: "ed-to-row", title: elsewhere ? "The same post (text, tags, files, edit period) also in this logbook" : "Choose another logbook first" },
+        copy, ` Also keep a copy in ${logbookName}`),
+      el("label", { class: "ed-to-row", title: "Readable by everyone logged in to SciLog (any PSI account), with its attachments; undo from the post's ⋯ menu" },
+        share, " 🌐 Share with everyone with a PSI account (the link is shown after posting)"));
+  }
   const ctx = {
     logbook, postId, pending: 0,
     status(text, bad = false) { statusLine.textContent = text; statusLine.classList.toggle("bad", bad); },
@@ -182,13 +213,14 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
       el("button", { class: "ed-fold", onclick: () => placeEditor(dialog, dialog.dataset.dock, !dialog.classList.contains("folded")) }, "▾"),
       el("button", { title: "Close (the draft is kept)", onclick: () => close() }, "✕")),
     area,
+    toPanel,
     el("div", { class: "ed-foot" },
       tagsInput, period,
       state.me?.as_beamline ? el("span", { class: "ed-as", title: "Whose access the viewer uses: the badge in the bar changes it",
         text: "👥 saved as the beamline account" }) : null,
       el("button", { title: "Attach files: HTML files become interactive plots", onclick: () => attach.click() }, "📎 Attach"),
       attach, statusLine, el("span", { class: "spacer" }),
-      el("button", { onclick: () => close() }, "Cancel"), saveButton));
+      el("button", { onclick: () => close() }, "Cancel"), toButton, saveButton));
   document.body.append(dialog);
   dialog.addEventListener("cancel", (e) => { e.preventDefault(); close(); });
   // Escape closes (a non-modal dialog does not on its own), unless CKEditor uses it for one of its balloons
@@ -200,10 +232,12 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
   title.addEventListener("click", () => { if (dialog.classList.contains("folded")) placeEditor(dialog, dialog.dataset.dock, false); });
 
   let editor = null;
+  let outlineCard = null;   // headctx.js: where a heading lands
   let dirty = false;
 
   function close(force = false) {
     if (!force && dirty && !confirm("Close the editor? Your changes stay as a draft in this browser and come back the next time you open it.")) return;
+    outlineCard?.destroy();
     editor?.destroy();
     dialog.close();
     dialog.remove();
@@ -229,15 +263,17 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
     editor = await CK.ClassicEditor.create(holder, editorConfig(CK, ctx, initial));
     editor.plugins.get("FileRepository").createUploadAdapter = (loader) => new EcoUploadAdapter(loader, ctx);
     window.ecoEditor = editor;  // the open editor, for the browser console (and tests)
+    // comments are not in the outline: no card for them
+    if (typeof attachHeadingContext === "function" && !comment && !isComment) {
+      try { outlineCard = attachHeadingContext(editor, dialog, { postId, near }); } catch (e) { console.warn("outline card:", e); }
+    }
     const keep = () => { dirty = true; writeDraft(key, { html: editor.getData(), tags: tagList(), t: Date.now() }); ctx.status("draft kept in this browser"); };
     editor.model.document.on("change:data", keep);
     tagsInput.addEventListener("input", keep);
-  let outlineCard = null;   // headctx.js: where a heading lands
     editor.editing.view.focus();
   } catch (e) {
     area.replaceChildren(el("p", { class: "hint bad", text: `The editor could not open: ${e.message}` }));
     return;
-    outlineCard?.destroy();
   }
 
   function tagList() { return tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean); }
@@ -263,10 +299,6 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
       }
     }
     attach.value = "";
-    // comments are not in the outline: no card for them
-    if (typeof attachHeadingContext === "function" && !comment && !isComment) {
-      try { outlineCard = attachHeadingContext(editor, dialog, { postId, near }); } catch (e) { console.warn("outline card:", e); }
-    }
   };
 
   async function save() {
@@ -290,6 +322,20 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
         if (comment) body.comment_on = comment.id;
         if (reply) body.reply_to = reply.id;
       }
+      if (canPostTo && dest.open && (dest.target !== logbook || dest.share)) {
+        const alsoIn = dest.target !== logbook && dest.copy ? logbook : null;
+        for (const lb of [dest.target, alsoIn]) {
+          if (lb && !(await allowWritingTo(lb, lbName(lb)))) { ctx.status("not posted: writing is not switched on there", true); unbusy(); return; }
+        }
+        const res = await writeApi("/api/save-to", "POST", { target: dest.target, html, tags: body.tags, edit_days: body.edit_days, also_in: alsoIn, share: dest.share });
+        dropDraft(key);
+        dirty = false;
+        close(true);
+        const here = dest.target === logbook ? res.post : res.copy;
+        if (here && onSaved) onSaved(here);
+        showPosted(res, dest.target, lbName(dest.target), alsoIn, dest.share);
+        return;
+      }
       const post = postId ? await writeApi(`/api/save/${postId}`, "PATCH", body) : await writeApi("/api/save", "POST", body);
       dropDraft(key);
       dirty = false;
@@ -302,6 +348,52 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
   }
   saveButton.onclick = save;
   dialog.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); } });
+}
+
+function mayWriteTo(id) {
+  const w = state.me?.write_logbooks;
+  return !!state.me?.writes && (w === "all" || (w || []).includes(id));
+}
+
+// writing to a logbook other than the open one: switched on there first, if the user agrees
+async function allowWritingTo(id, name) {
+  if (mayWriteTo(id)) return true;
+  if (!state.me?.writes) return false;
+  if (!confirm(`Allow writing to "${name}"?\n\nThe post goes there, and you can then post to it from here. ` +
+               (window.ScilogBrowser ? "This is remembered in this browser." : "This is remembered for you (in ~/.config/scilog-viewer/config.json)."))) return false;
+  try { state.me = await writeApi("/api/write-logbook", "POST", { logbook: id, on: true }); }
+  catch (e) { toast(`Not switched on: ${e.message}`); return false; }
+  return mayWriteTo(id);
+}
+
+// after "Post to …": where it went and, shared, the links to give to others
+function showPosted(res, target, targetName, alsoIn, shared) {
+  const elsewhere = target !== state.logbook?.id;
+  if (!shared) {
+    toast(elsewhere ? `Posted to ${targetName}${alsoIn ? ", with a copy here" : ""}` : "Saved to SciLog");
+    return;
+  }
+  document.getElementById("posted-dialog")?.remove();
+  const viewerLink = (lb, id) => `${location.origin}/#lb=${lb}&post=${id}`;
+  const lbOf = (id) => state.logbooks.find((l) => l.id === id) || { id, name: id };
+  const row = (label, text, hint) => el("div", { class: "pd-row" },
+    el("div", { class: "pd-label", text: label }),
+    el("div", { class: "pd-line" }, el("input", { class: "pd-link", value: text, readonly: "", onfocus: (e) => e.target.select() }),
+      el("button", { onclick: () => copyText(text, label) }, "Copy")),
+    hint ? el("div", { class: "pd-hint", text: hint }) : null);
+  const dialog = el("dialog", { id: "posted-dialog" });
+  dialog.append(
+    el("div", { class: "ed-head" }, el("strong", { text: `Posted to ${targetName}${alsoIn ? ", with a copy here" : ""}` }), el("span", { class: "spacer" }),
+      el("button", { title: "Close", onclick: () => dialog.close() }, "✕")),
+    el("div", { class: "pd-body" },
+      el("p", { text: "🌐 Readable by everyone logged in to SciLog (any PSI account), with its attachments." }),
+      row("SciLog link and time", scilogLogbookLink(res.post, lbOf(target)),
+        "SciLog has no link to a single post yet: the logbook's address, with the post's time and title to find it by."),
+      row("Link for the SciLog viewer", viewerLink(target, res.post.id), "Opens the post itself, for people who use this viewer."),
+      res.copy && elsewhere ? row("The copy here, in the viewer", viewerLink(state.logbook.id, res.copy.id)) : null));
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function editorConfig(CK, ctx, initial) {

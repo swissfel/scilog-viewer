@@ -594,6 +594,20 @@ class DemoReader:
     def views(self, parent_ids):
         return []
 
+    # the view last chosen: kept for as long as the demo runs (nothing of SciLog's is written)
+    def me(self):
+        return {"id": "0" * 24, "username": "demo"}
+
+    def preferences(self, user_id):
+        return [dict(p) for p in getattr(self, "_prefs", [])]
+
+    def create_preferences(self, payload):
+        self._prefs = [dict(payload, id="1" * 24)]
+        return self._prefs[0]
+
+    def update_preferences(self, pref_id, payload):
+        self._prefs[0].update(payload)
+
     def image(self, file_id):
         return self._bytes(file_id), "image/png"
 

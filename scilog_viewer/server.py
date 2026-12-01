@@ -70,6 +70,35 @@ def view_version(raw):
     return hashlib.sha1(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def scilog_order(rows, logbook_id):
+    """Views in the order SciLog's page lists them: the logbook's own first, then its
+    location's, each oldest first (SciLog asks without an order, and gets them as stored).
+    The first is the one SciLog's page opens."""
+    return sorted(rows, key=lambda r: (r.get("parentId") != logbook_id, r["id"]))
+
+
+def _readers(lb):
+    """Who can read a logbook: its readACL, or (older ones) its owner and access groups."""
+    if isinstance(lb.get("readACL"), list) and lb["readACL"]:
+        return sorted(set(lb["readACL"]))
+    return sorted({g for g in [lb.get("ownerGroup"), *(lb.get("accessGroups") or ())] if g})
+
+
+def _editors(lb):
+    if isinstance(lb.get("updateACL"), list) and lb["updateACL"]:
+        return sorted(set(lb["updateACL"]))
+    return _readers(lb)
+
+
+def default_view_configuration(logbook_id):
+    """SciLog's own default layout (web/src/app/core/views.service.ts): tasks beside the logbook."""
+    return {"isTemplate": False, "widgetConfig": [
+        {"cols": 1, "rows": 4, "y": 0, "x": 0, "config": {"general": {"type": "tasks", "title": "Tasks"}, "filter": {}, "view": {}}},
+        {"cols": 2, "rows": 4, "y": 0, "x": 1, "config": {"general": {"type": "logbook", "title": "Logbook view"},
+         "filter": {"targetId": logbook_id, "additionalLogbooks": [], "tags": []},
+         "view": {"order": ["defaultOrder ASC"], "hideMetadata": False, "showSnippetHeader": False}}}]}
+
+
 def view_summary(raw, logbook_id, names):
     """A view as the page shows it: name, when made (from its id), panels in words."""
     panels = []
@@ -91,6 +120,9 @@ def view_summary(raw, logbook_id, names):
             "created": int(raw["id"][:8], 16) if _ID.match(raw.get("id", "")) else 0,
             "on": "logbook" if raw.get("parentId") == logbook_id else "location",
             "personal": name.endswith("_personal"), "template": bool((raw.get("configuration") or {}).get("isTemplate")),
+            # who may read it, as SciLog says (None: SciLog did not say -- newer views come without it)
+            "read": [str(g) for g in raw["readACL"]] if isinstance(raw.get("readACL"), list) else None,
+            "edit": [str(g) for g in raw["updateACL"]] if isinstance(raw.get("updateACL"), list) else None,
             "panels": panels, "version": view_version(raw)}
 
 
@@ -730,9 +762,84 @@ class Store:
         parents = [logbook_id] + ([lb["location"]] if _ID.match(str(lb.get("location") or "")) else [])
         names = {row["id"]: row["name"] for row in self.list_logbooks()}
         rows = [r for r in self.reader.views(parents) if not r.get("deleted")]
-        return {"views": [view_summary(r, logbook_id, names) for r in sorted(rows, key=lambda r: r["id"])],
+        me = self.me()
+        return {"views": [view_summary(r, logbook_id, names) for r in scilog_order(rows, logbook_id)],
                 "logbooks": [{"id": k, "name": v} for k, v in sorted(names.items(), key=lambda kv: kv[1].lower())],
-                "can_edit": self.may_write_to(logbook_id)[0]}
+                "can_edit": self.may_write_to(logbook_id)[0],
+                # what the "who can see / change it" menus choose from
+                "access": {"me": me["email"], "logbook_read": _readers(lb), "logbook_edit": _editors(lb),
+                           "everyone": EVERYONE_LOGGED_IN}}
+
+    # -- who can see and change a view, a new view, the view SciLog opens first ---------------
+
+    #: "who can see it" and "who can change it", as the page offers them
+    VIEW_READ = ("me", "logbook", "everyone")
+    VIEW_EDIT = ("me", "logbook")
+
+    def set_view_access(self, logbook_id, view_id, version, read=None, edit=None):
+        """Who can see a view (its readACL: you, the logbook's readers, everyone logged in)
+        and who can change it (updateACL: you, or the logbook's writers). SciLog allows the
+        first to whoever may change the view, the second to its admin groups only."""
+        if read not in (None, *self.VIEW_READ) or edit not in (None, *self.VIEW_EDIT) or (read is None and edit is None):
+            raise ValueError("choose who can see it or who can change it")
+        raw = self._view_for_change(logbook_id, view_id, version)
+        lb, me = self.reader.logbook(logbook_id), self.me()["email"]
+        payload = {}
+        if read:
+            payload["readACL"] = {"me": [me], "logbook": _readers(lb), "everyone": sorted({*_readers(lb), EVERYONE_LOGGED_IN})}[read]
+        if edit:
+            payload["updateACL"] = [me] if edit == "me" else _editors(lb)
+        self.reader.update_view(view_id, payload)
+        names = {row["id"]: row["name"] for row in self.list_logbooks()}
+        return view_summary(self.reader.view(view_id), logbook_id, names)
+
+    def create_view(self, logbook_id, name, from_view=None, read="logbook"):
+        """A new view of this logbook: a copy of another (its panels and layout) or SciLog's
+        default layout (tasks beside the logbook). SciLog's page lists it last."""
+        self._check_write(logbook_id)
+        name = str(name or "").strip()[:120]
+        if not name:
+            raise ValueError("a view needs a name")
+        if read not in self.VIEW_READ:
+            raise ValueError("choose who can see it")
+        lb = self.reader.logbook(logbook_id)
+        if from_view:
+            if not _ID.match(str(from_view)):
+                raise ValueError("not a view id")
+            source = self.reader.view(from_view)
+            if source.get("parentId") not in (logbook_id, lb.get("location")):
+                raise PermissionError("that view does not belong to this logbook")
+            configuration = json.loads(json.dumps(source.get("configuration") or {}))
+            description = source.get("description") or ""
+        else:
+            configuration, description = default_view_configuration(logbook_id), ""
+        configuration["isTemplate"] = False
+        payload = {"name": name, "description": description, "snippetType": "view", "parentId": logbook_id,
+                   "configuration": configuration}
+        if lb.get("location"):
+            payload["location"] = lb["location"]
+        if read != "logbook":   # left out, SciLog gives it the logbook's readers (and the creator)
+            me = self.me()["email"]
+            payload["readACL"] = [me] if read == "me" else sorted({*_readers(lb), EVERYONE_LOGGED_IN, me})
+        made = self.reader.create_view(payload)
+        names = {row["id"]: row["name"] for row in self.list_logbooks()}
+        return view_summary(self.reader.view(made["id"]), logbook_id, names)
+
+    def make_first(self, logbook_id, view_id, version):
+        """Put a view where SciLog's page opens: SciLog shows the oldest of a logbook's views
+        first, so a new copy would come last. Instead this view and the first one trade their
+        names and panels; who can see and change them stays with their places. Returns the id
+        that now holds this view's panels."""
+        raw = self._view_for_change(logbook_id, view_id, version)
+        rows = [r for r in self.reader.views([logbook_id]) if not r.get("deleted")]
+        first = scilog_order(rows, logbook_id)[0] if rows else None
+        if first is None or first["id"] == view_id:
+            raise ValueError("this view is already the one SciLog opens first")
+        first = self._view_for_change(logbook_id, first["id"], None)
+        keep = ("name", "description", "configuration")
+        self.reader.update_view(first["id"], {k: raw.get(k) for k in keep if raw.get(k) is not None})
+        self.reader.update_view(view_id, {k: first.get(k) for k in keep if first.get(k) is not None})
+        return {"first": first["id"], "moved": view_id}
 
     def _view_for_change(self, logbook_id, view_id, version):
         self._check_write(logbook_id)
@@ -768,6 +875,44 @@ class Store:
         raw = self._view_for_change(logbook_id, view_id, version)
         self.reader.delete_view(view_id)
         return {"deleted": view_id, "name": raw.get("name")}
+
+    # -- what the reader chose last, kept in SciLog (its user-preferences) ---------------------
+
+    #: what the page's view menu can choose: all posts, mine, one tag, or one of SciLog's views
+    VIEW_CHOICE = re.compile(r"^(all|mine|tag:[^\x00-\x1f]{1,200}|sv:[0-9a-f]{24})$")
+
+    def _user_id(self):
+        reader = self.reader
+        if getattr(self, "_user", (None,))[0] is not reader:
+            self._user = (reader, reader.me()["id"])
+        return self._user[1]
+
+    def _preferences(self):
+        rows = self.reader.preferences(self._user_id())
+        return rows[0] if rows else None
+
+    def preferences(self):
+        """{"last_view": {logbook id: choice}}, as kept in SciLog for this user."""
+        mine = (self._preferences() or {}).get("scilogViewer") or {}
+        return {"last_view": dict(mine.get("lastView") or {})}
+
+    def remember_view(self, logbook_id, choice):
+        """Keep in SciLog which view this user last chose for this logbook."""
+        if not _ID.match(logbook_id or ""):
+            raise ValueError("not a logbook id")
+        if not isinstance(choice, str) or not self.VIEW_CHOICE.match(choice):
+            raise ValueError("not a view the page offers")
+        record = self._preferences()
+        mine = dict((record or {}).get("scilogViewer") or {})
+        last = dict(mine.get("lastView") or {})
+        if last.get(logbook_id) != choice:
+            last[logbook_id] = choice
+            mine["lastView"] = last
+            if record:
+                self.reader.update_preferences(record["id"], {"scilogViewer": mine})
+            else:
+                self.reader.create_preferences({"userId": self._user_id(), "collections": [], "scilogViewer": mine})
+        return {"last_view": last}
 
     def for_editor(self, logbook_id, post_id):
         """The post (or comment) as the editor opens it."""
@@ -885,10 +1030,57 @@ class Store:
 
     def _reread(self, logbook_id, post_id):
         """The post as the page shows it, after a write: what changed since
-        the last look is read (the whole logbook if it was not read yet)."""
+        the last look is read. A logbook not read here (one posted to from
+        another) is not read for it: the post alone is."""
+        if logbook_id not in self.logbooks:
+            return self.record(self._loose(logbook_id, post_id))
         book = self.logbooks.get(logbook_id)
         self.posts(logbook_id, book["since"] if book else None)
         return self.logbooks[logbook_id]["posts"][post_id]
+
+    def _loose(self, logbook_id, post_id):
+        """A post of a logbook not read here, straight from SciLog (without its comments)."""
+        raw = self.reader.post(post_id)
+        if raw.get("parentId") != logbook_id or raw.get("deleted"):
+            raise KeyError(f"no post {post_id} in this logbook")
+        return raw
+
+    def save_to(self, target, html, tags, edit_days=None, also_in=None, share=False):
+        """A new post written in one logbook's editor, posted to `target` (any logbook
+        writing is switched on for), and optionally a copy of it to `also_in` (the
+        logbook the editor was opened in), and shared with everyone logged in.
+
+        Files uploaded while writing got the access of the logbook the editor was
+        opened in; they are made readable by the target's readers too, or its
+        readers would see the post with broken images. Returns {"post", "copy"}."""
+        for lb in (target, also_in):
+            if lb is not None and not _ID.match(str(lb)):
+                raise ValueError("not a logbook id")
+        if also_in == target:
+            also_in = None
+        self._check_write(target)
+        if also_in:
+            self._check_write(also_in)
+        uploads = dict(self.uploads)              # save() lets go of them: the copy needs them too
+        post = self.save(target, None, html, tags, None, edit_days)
+        files = {f["fileId"] for f in self.reader.post(post["id"]).get("files") or () if f.get("fileId")}
+        if files:
+            book = self.reader.logbook(target)
+            readers = book.get("readACL") if isinstance(book.get("readACL"), list) else \
+                [g for g in [book.get("ownerGroup"), *(book.get("accessGroups") or ())] if g]
+            for f in files:
+                acl = list(self.reader.file_snippet(f).get("readACL") or ())
+                if not set(readers) <= set(acl):
+                    self.reader.set_read_acl("filesnippet", f, sorted(set(acl) | set(readers)))
+        copy = None
+        if also_in:
+            self.uploads.update({k: v for k, v in uploads.items() if k in files})
+            copy = self.save(also_in, None, html, tags, None, edit_days)
+        if share:
+            post = self.share(target, post["id"])
+            if copy:
+                copy = self.share(also_in, copy["id"])
+        return {"post": post, "copy": copy}
 
     def share(self, logbook_id, post_id, on=True):
         """Make a post readable by everyone logged in to SciLog (any PSI
@@ -896,7 +1088,7 @@ class Store:
         itself, in that order, so the post is never visible with a broken
         image. SciLog allows this to whoever may change the post, also after
         its edit period."""
-        raw = self._raw(logbook_id, post_id)
+        raw = self._raw(logbook_id, post_id) if logbook_id in self.logbooks else self._loose(logbook_id, post_id)
         self._check_write(logbook_id, raw)
         current = self.reader.post(post_id)
 
@@ -921,7 +1113,8 @@ class Store:
         elif current.get("readACL") is not None:
             raw["readACL"] = list(current["readACL"])
         record = self.record(raw)
-        self.logbooks[logbook_id]["posts"][post_id] = record
+        if logbook_id in self.logbooks:
+            self.logbooks[logbook_id]["posts"][post_id] = record
         return record
 
     def set_heading(self, logbook_id, post_id, index, level):
@@ -1167,6 +1360,13 @@ class _TaskWrite(_Write):
             await self.run(store.update_task, lb, task_id, b.get("text"), b.get("done"))
 
 
+class _SaveTo(_Write):
+    async def post(self):
+        b = self.body()
+        await self.run(self.app.store.save_to, b.get("target"), b.get("html", ""), b.get("tags"), b.get("edit_days"),
+                       b.get("also_in"), bool(b.get("share")))
+
+
 class _Heading(_Write):
     async def post(self, post_id):
         b = self.body()
@@ -1200,6 +1400,36 @@ class _View(_Write):
             await self.run(self.app.store.remove_view, b.get("logbook"), view_id, b.get("version"))
         else:
             await self.run(self.app.store.change_view, b.get("logbook"), view_id, b.get("version"), b.get("changes"))
+
+
+class _Prefs(_Base):
+    async def get(self):
+        try:
+            self.finish(await self.blocking(self.app.store.preferences))
+        except Exception as exc:  # no SciLog, no record: the page keeps its own copy
+            self.set_status(400)
+            self.finish({"error": str(exc).strip("'")})
+
+
+class _PrefsView(_Write):
+    async def post(self):
+        b = self.body()
+        await self.run(self.app.store.remember_view, b.get("logbook"), b.get("view"))
+
+
+class _ViewNew(_Write):
+    async def post(self):
+        b = self.body()
+        await self.run(self.app.store.create_view, b.get("logbook"), b.get("name"), b.get("from"), b.get("read") or "logbook")
+
+
+class _ViewMore(_Write):
+    async def post(self, view_id, action):
+        b = self.body()
+        if action == "access":
+            await self.run(self.app.store.set_view_access, b.get("logbook"), view_id, b.get("version"), b.get("read"), b.get("edit"))
+        else:
+            await self.run(self.app.store.make_first, b.get("logbook"), view_id, b.get("version"))
 
 
 class _Token(_Base):
@@ -1365,6 +1595,7 @@ class ScilogApp:
                 (r"/api/upload", _Upload),
                 (r"/api/save", _Save),
                 (r"/api/save/([0-9a-f]{24})", _Save),
+                (r"/api/save-to", _SaveTo),
                 (r"/api/heading/([0-9a-f]{24})", _Heading),
                 (r"/api/share/([0-9a-f]{24})", _Share),
                 (r"/api/delete/([0-9a-f]{24})", _Delete),
@@ -1374,8 +1605,12 @@ class ScilogApp:
                 (r"/api/task/([0-9a-f]{24})/(delete|move)", _TaskWrite),
                 (r"/api/write-logbook", _WriteLogbook),
                 (r"/api/views", _Views),
+                (r"/api/prefs", _Prefs),
+                (r"/api/prefs/view", _PrefsView),
                 (r"/api/view/([0-9a-f]{24})", _View),
                 (r"/api/view/([0-9a-f]{24})/(delete)", _View),
+                (r"/api/view/new", _ViewNew),
+                (r"/api/view/([0-9a-f]{24})/(access|first)", _ViewMore),
                 (r"/img/([0-9a-f]{24})", _Image),
                 (r"/file/([0-9a-f]{24})", _File),
             ],
