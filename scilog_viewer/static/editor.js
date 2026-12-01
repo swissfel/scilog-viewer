@@ -232,10 +232,12 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
     const keep = () => { dirty = true; writeDraft(key, { html: editor.getData(), tags: tagList(), t: Date.now() }); ctx.status("draft kept in this browser"); };
     editor.model.document.on("change:data", keep);
     tagsInput.addEventListener("input", keep);
+  let outlineCard = null;   // headctx.js: where a heading lands
     editor.editing.view.focus();
   } catch (e) {
     area.replaceChildren(el("p", { class: "hint bad", text: `The editor could not open: ${e.message}` }));
     return;
+    outlineCard?.destroy();
   }
 
   function tagList() { return tagsInput.value.split(",").map((t) => t.trim()).filter(Boolean); }
@@ -261,6 +263,10 @@ async function openEditor({ logbook, logbookName, postId = null, onSaved, near =
       }
     }
     attach.value = "";
+    // comments are not in the outline: no card for them
+    if (typeof attachHeadingContext === "function" && !comment && !isComment) {
+      try { outlineCard = attachHeadingContext(editor, dialog, { postId, near }); } catch (e) { console.warn("outline card:", e); }
+    }
   };
 
   async function save() {

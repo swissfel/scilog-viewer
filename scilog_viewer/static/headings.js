@@ -19,12 +19,37 @@ function setHeadingsPane(on) { hdState.on = on; renderHeadings(); }
 // with every piece of a long logbook, and the html of every post with it.
 function headingsOf(p) { return headsOf(p).filter((h) => h.text); }
 
+// The post being written, while the editor is open (headctx.js): its headings are shown at
+// the place it goes to -- {heads: [{level, text}], postId (edited), near: {id, where}} -- so
+// the outline grows while it is typed.
+function setDraftOutline(draft) {
+  hdState.draft = draft;
+  clearTimeout(hdState.draftTimer);
+  hdState.draftTimer = setTimeout(() => {
+    renderHeadings();
+    const row = $("#headings").querySelector(".hd-draft.hd-here") || $("#headings").querySelector(".hd-draft");
+    if (row && !$("#headings").matches(":hover")) row.scrollIntoView({ block: "nearest" });
+  }, 250);
+}
+
 function headingItems() {
   const items = [], stack = [];
-  for (const p of state.posts) {
-    const hs = headingsOf(p);
-    const list = hs.length ? hs.map((h) => ({ ...h, post: p, key: `${p.id}:${h.index}` }))
-      : hdState.loose ? [{ level: 7, text: p.title || "(no title)", post: p, key: p.id, loose: true }] : [];
+  const draft = hdState.draft;
+  let at = draft ? state.posts.length : -1;
+  if (draft && (draft.postId || draft.near)) {
+    const id = draft.postId || draft.near.id, i = state.posts.findIndex((p) => p.id === id);
+    if (i >= 0) at = i + (draft.near && draft.near.where !== "before" ? 1 : 0);
+  }
+  const draftItems = () => (draft.heads || []).map((h, i) => ({ ...h, draft: true, key: `draft:${i}` }));
+  for (let n = 0; n <= state.posts.length; n++) {
+    const p = state.posts[n];
+    let list = [];
+    if (n === at) list = draftItems();
+    if (p && !(draft && draft.postId === p.id)) {
+      const hs = headingsOf(p);
+      list = list.concat(hs.length ? hs.map((h) => ({ ...h, post: p, key: `${p.id}:${h.index}` }))
+        : hdState.loose ? [{ level: 7, text: p.title || "(no title)", post: p, key: p.id, loose: true }] : []);
+    }
     for (const it of list) {
       while (stack.length && stack[stack.length - 1].level >= it.level) stack.pop();
       it.depth = stack.length;
@@ -63,6 +88,14 @@ function renderHeadings() {
   const hidden = (it) => { for (let a = it.parent; a; a = a.parent) if (hdState.collapsed.has(a.key)) return true; return false; };
   for (const it of items) {
     if (hidden(it)) continue;
+    if (it.draft) {   // the post being written
+      const row = el("div", { class: `hd-item hd-l${it.level} hd-draft${it.here ? " hd-here" : ""}`, title: `${it.text}\n(being written)`,
+        onclick: () => window.ecoEditor && window.ecoEditor.editing.view.focus() },
+        el("span", { class: "hd-fold" }), el("span", { class: "hd-text", text: it.text }), el("span", { class: "hd-time", text: "✎" }));
+      row.style.paddingLeft = `${4 + it.depth * 14}px`;
+      frag.append(row);
+      continue;
+    }
     const p = it.post;
     if (hdState.dates && dayKey(p.t) !== day) {
       day = dayKey(p.t);
