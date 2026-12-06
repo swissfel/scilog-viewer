@@ -101,7 +101,21 @@ jobs:
             export SCILOG_KEYSTORE="$RUNNER_TEMP/scilog.jks"
           fi
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --console=plain
+          # Maven Central / the plugin portal now and then fail to serve a plugin to the
+          # runners (v0.2.18 and v0.2.19 lost their release this way): try three times,
+          # the later attempts without Gradle's cached failures
+          for attempt in 1 2 3; do
+            refresh=""
+            if [ "$attempt" -gt 1 ]; then refresh="--refresh-dependencies"; fi
+            if ./gradlew :app:assembleRelease --console=plain $refresh; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "::warning::APK build attempt $attempt failed, trying again in 60 s"
+            sleep 60
+          done
           mkdir -p ../out && cp app/build/outputs/apk/release/app-release.apk ../out/scilog-viewer-android.apk
       - uses: actions/upload-artifact@v4
         with: { name: scilog-viewer-android.apk, path: out/scilog-viewer-android.apk }
