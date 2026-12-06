@@ -53,7 +53,7 @@ try {
   const attachment = post.locator("a.attachment");
   check((await attachment.getAttribute("download")) !== null && /\/filesnippet\/[0-9a-f]{24}\/files$/.test(await attachment.getAttribute("href")),
     "attachments are saved from SciLog, never opened in SciLog's origin");
-  await post.locator(".plot button").click();
+  await post.locator(".plot .plot-toggle").click();
   const summary = await sl.frameLocator(`#p-${postId} .plot iframe`).locator("summary").textContent({ timeout: 10000 });
   const frame = sl.frames().find((f) => f !== sl.mainFrame());
   const inside = await frame.evaluate(() => {
@@ -64,6 +64,19 @@ try {
   });
   check(summary === "scan_4217" && inside.origin === "null" && inside.storage === "blocked" && inside.parentPage === "blocked",
     "its plot opens sandboxed: SciLog's login cannot be reached from it");
+  await sl.frameLocator(`#p-${postId} .plot iframe`).locator("#pic").click();
+  await sl.waitForSelector("#lightbox img", { timeout: 5000 });
+  check((await sl.locator("#lightbox img").getAttribute("src")).startsWith("data:image/png"),
+    "a picture in its plot opens in the viewer's lightbox inside SciLog's page");
+  await sl.locator("#lightbox-close").click();
+  const [tab] = await Promise.all([sl.context().waitForEvent("page"), post.locator(".plot .plot-tab").click()]);
+  const tabFrame = tab.frameLocator("iframe");
+  check(await tabFrame.locator("summary").textContent({ timeout: 10000 }) === "scan_4217", "its plot opens in a tab of its own");
+  await tabFrame.locator("#pic").click();
+  const tabOrigin = await tab.frames().find((f) => f !== tab.mainFrame()).evaluate(() => self.origin);
+  check(tabOrigin === "null" && await tabFrame.locator("#svz img").isVisible(), "sandboxed there too, zooming its pictures itself");
+  check(await tab.evaluate(() => window.opener === null), "and once the plot is written the tab no longer holds SciLog's page");
+  await tab.close();
 
   await sl.click('#composer button:has-text("Allow writing here")');
   const lb = await sl.evaluate(() => state.logbook.id);

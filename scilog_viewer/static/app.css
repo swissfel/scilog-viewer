@@ -111,7 +111,14 @@ body.no-outline #outline { display: none; }
 
 .plot { display: block; margin: 8px 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .plot .plot-bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: var(--panel); font-size: .9em; }
-.plot iframe { display: block; width: 100%; height: 480px; border: 0; background: #fff; resize: vertical; overflow: auto; }
+.plot .plot-bar a { margin-left: auto; }
+.plot iframe { display: block; width: 100%; height: 480px; border: 0; background: #fff; }
+/* the bar under a plot: drag it for the plot's height */
+.plot-grip { position: relative; height: 12px; cursor: row-resize; touch-action: none; background: var(--panel); border-top: 1px solid var(--line); }
+.plot-grip::after { content: ""; position: absolute; left: 50%; top: 4px; width: 44px; height: 4px; margin-left: -22px; border-radius: 2px; background: var(--muted); opacity: .6; }
+.plot-grip:hover::after, body.resizing-rows .plot-grip::after { background: var(--accent); opacity: 1; }
+body.resizing-rows, body.resizing-rows * { cursor: row-resize !important; user-select: none; }
+body.resizing-rows iframe { pointer-events: none; }
 
 #day-banner { display: none; }
 #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);

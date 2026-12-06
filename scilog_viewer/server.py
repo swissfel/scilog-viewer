@@ -1577,6 +1577,22 @@ class _Image(_Base):
         self.finish(data)
 
 
+_FRAME_ZOOM = None
+
+
+def _frame_zoom():
+    """The script put into every plot (static/frame-zoom.js): a picture clicked in it is shown in the
+    viewer's lightbox, or zoomed in the plot's own tab."""
+    global _FRAME_ZOOM
+    if _FRAME_ZOOM is None:
+        try:
+            with open(os.path.join(STATIC_DIR, "frame-zoom.js"), "rb") as f:
+                _FRAME_ZOOM = b"<script>" + f.read().replace(b"</", b"<\\/") + b"</script>"
+        except OSError:
+            _FRAME_ZOOM = b""
+    return _FRAME_ZOOM
+
+
 class _File(_Base):
     async def get(self, file_id):
         data, ctype, name = await self.blocking(self.app.store.file, file_id)
@@ -1588,6 +1604,7 @@ class _File(_Base):
             # a plot: scripts run, but in an origin of its own (no cookie, no page)
             self.set_header("Content-Type", "text/html; charset=utf-8")
             self.set_header("Content-Security-Policy", "sandbox allow-scripts")
+            data = bytes(data) + _frame_zoom()
         self.finish(data)
 
 

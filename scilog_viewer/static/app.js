@@ -433,11 +433,25 @@ function renderFlow() {
   observePosts();
 }
 
+// where the viewer's files are (frame-zoom.js lies beside this script)
+const STATIC_URL = new URL(".", document.currentScript?.src || location.href).href;
+
+// a picture a plot's frame sends up: only from one of the frames of this page, only a picture
+// (a data: image or one from the web; an <img> runs nothing either way)
+addEventListener("message", (e) => {
+  const src = e.data && e.data.scilogViewerImage;
+  if (typeof src !== "string" || !/^(data:image\/(png|jpeg|gif|webp|avif|bmp|svg\+xml)[;,]|https?:\/\/)/i.test(src)) return;
+  if (![...document.querySelectorAll(".plot iframe")].some((f) => f.contentWindow === e.source)) return;
+  lightbox(src);
+});
+
 function preparePlot(span) {
   const id = span.dataset.file, name = span.dataset.name || "plot";
+  const toggle = el("button", { class: "plot-toggle", onclick: () => togglePlot(span, id, toggle) }, "▶ Show the interactive plot");
   const bar = el("div", { class: "plot-bar" },
     el("span", { text: `📈 ${name}` }),
-    el("button", { onclick: () => runPlot(span, id) }, "▶ Show the interactive plot"),
+    toggle,
+    el("button", { class: "plot-tab", title: "Open the plot in a browser tab of its own", onclick: () => plotTab(id, name) }, "↗ In a tab"),
     window.ScilogBrowser?.inScilog
       // inside SciLog's page the file comes from SciLog's own origin: saved, never opened there
       ? el("a", { href: window.ScilogBrowser.fileUrl("file", id), download: name }, "download")
@@ -445,33 +459,94 @@ function preparePlot(span) {
   span.replaceChildren(bar);
 }
 
-function runPlot(span, id) {
-  // its own origin (the server sends CSP sandbox): no cookie, no access to this page
-  const frame = el("iframe", { src: `file/${id}`, sandbox: "allow-scripts", loading: "lazy", title: span.dataset.name || "plot" });
-  if (window.ScilogBrowser?.inScilog) {
-    // inside SciLog's page: read from SciLog, given to the frame as its document; the sandbox gives it an
-    // origin of its own, so SciLog's login cannot be reached from it
-    span.querySelector("button")?.remove();
-    span.append(frame);
-    frame.removeAttribute("src");
-    fetch(window.ScilogBrowser.fileUrl("file", id), { credentials: "same-origin" })
-      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`${r.status}`))))
-      .then((html) => { frame.srcdoc = html; })
-      .catch((e) => { frame.srcdoc = `<p style="font:14px sans-serif">The plot could not be read (${e.message}).</p>`; });
-    return;
-  }
-  if (window.ScilogBrowser) {
-    // In the browser-only viewer the plot comes from its service worker, which gives it an origin of its own
-    // (a sandbox header). A sandbox attribute would make the browser skip the worker, so there is none -- and
-    // without a running worker there is no plot rather than one outside a sandbox.
-    if (!navigator.serviceWorker?.controller) {
+// Inside SciLog's page a plot is read from SciLog (with its login) and sent to plot-frame.html, opened from
+// the viewer's own site in a sandboxed frame: the plot runs there under that site's script policy, not
+// SciLog's, and in an origin of its own, so SciLog's login cannot be reached from it. host: the page around
+// it shows pictures in its lightbox.
+function plotFrame(frame, id, host) {
+  const html = fetch(window.ScilogBrowser.fileUrl("file", id), { credentials: "same-origin" })
+    .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`${r.status}`))))
+    .catch((e) => plotError(e));
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.addEventListener("load", () => html.then((h) => frame.contentWindow?.postMessage({ scilogViewerPlot: h, host }, "*")), { once: true });
+  frame.src = new URL("plot-frame.html", STATIC_URL).href;
+}
+
+const plotError = (e) => `<p style="font:14px sans-serif">The plot could not be read (${String(e.message).replace(/</g, "&lt;")}).</p>`;
+
+// shown the first time, then hidden and shown again (the frame is kept: what was done in it stays)
+function togglePlot(span, id, button) {
+  let box = span.querySelector(".plot-frame");
+  if (!box) {
+    // in the browser-only viewer the plot comes from its service worker, which gives it an origin of its
+    // own (a sandbox header). A sandbox attribute would make the browser skip the worker, so there is none
+    // -- and without a running worker there is no plot rather than one outside a sandbox.
+    if (window.ScilogBrowser && !window.ScilogBrowser.inScilog && !navigator.serviceWorker?.controller) {
       span.append(el("p", { class: "hint", text: "Plots need the viewer's service worker, which this browser does not run here (a private window?)." }));
+      button.remove();
       return;
     }
-    frame.removeAttribute("sandbox");
+    // with the local server: its own origin too (the server sends CSP sandbox), no cookie, no page
+    const frame = el("iframe", { title: span.dataset.name || "plot" });
+    if (!window.ScilogBrowser) frame.setAttribute("sandbox", "allow-scripts");
+    const grip = el("div", { class: "plot-grip", title: "Drag to make the plot taller or shorter; double-click: tall or back" });
+    box = el("div", { class: "plot-frame" }, frame, grip);
+    box.hidden = true;
+    span.append(box);
+    dragHeight(grip, frame);
+    // tells the frame's zoom script that pictures can be shown here, in the viewer's lightbox
+    if (!window.ScilogBrowser?.inScilog) frame.addEventListener("load", () => frame.contentWindow?.postMessage("scilog-viewer:host", "*"));
+    if (window.ScilogBrowser?.inScilog) plotFrame(frame, id, true);
+    else frame.src = `file/${id}`;
   }
-  span.querySelector("button")?.remove();
-  span.append(frame);
+  box.hidden = !box.hidden;
+  button.textContent = box.hidden ? "▶ Show the interactive plot" : "▼ Hide the plot";
+}
+
+// the bar under a plot: drag it for the frame's height (the frames let no pointer through meanwhile)
+function dragHeight(grip, frame) {
+  grip.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    grip.setPointerCapture(e.pointerId);
+    const y0 = e.clientY, h0 = frame.offsetHeight;
+    document.body.classList.add("resizing-rows");
+    const move = (ev) => { frame.style.height = `${Math.max(120, Math.round(h0 + ev.clientY - y0))}px`; };
+    const up = () => {
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", up);
+      grip.removeEventListener("pointercancel", up);
+      document.body.classList.remove("resizing-rows");
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", up);
+    grip.addEventListener("pointercancel", up);
+  });
+  grip.addEventListener("dblclick", () => {
+    const tall = Math.round(window.innerHeight * 0.85);
+    frame.style.height = frame.offsetHeight < tall - 10 ? `${tall}px` : "";
+  });
+}
+
+// The plot in a browser tab of its own. With the local server or the browser-only viewer that is its file,
+// served in a sandbox of its own; inside SciLog's page (whose origin must not run it) a blank page holding
+// nothing but the plot's sandboxed frame (plotFrame).
+function plotTab(id, name) {
+  if (!window.ScilogBrowser?.inScilog) { window.open(`file/${id}`, "_blank", "noopener"); return; }
+  const w = window.open("", "_blank");
+  if (!w) { toast("The browser did not open a tab (a pop-up blocker?): use download"); return; }
+  const d = w.document;
+  d.open();
+  d.write('<!DOCTYPE html><meta charset="utf-8"><title></title><style>html,body{margin:0;height:100%;background:#fff}' +
+          'iframe{display:block;border:0;width:100%;height:100%}</style><body></body>');
+  d.close();
+  d.title = name;
+  const f = d.createElement("iframe");
+  plotFrame(f, id, false);
+  // the frame takes the plot from this page as the tab's opener; once it is written the tab forgets it
+  const forget = () => { try { w.opener = null; } catch (e) { /* closed */ } };
+  f.addEventListener("load", () => f.addEventListener("load", forget, { once: true }), { once: true });
+  setTimeout(forget, 30000);
+  d.body.replaceChildren(f);
 }
 
 // A picture on its own, as large as it can be and zoomable: pinch it (or turn the wheel) to

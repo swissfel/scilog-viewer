@@ -67,7 +67,8 @@ try {
   const png = [...fs.readFileSync(new URL("../android/app/src/main/res/mipmap-hdpi/ic_launcher.png", import.meta.url))];
   const [st, up] = await call(`/api/upload?logbook=${lb}`, "POST", { file: ["icon.png", "image/png", png] });
   check(st === 200 && up.image && /^img\//.test(up.url), "an image is uploaded to SciLog");
-  const tree = [...Buffer.from("<!doctype html><details open><summary>scan_4217</summary>x: 1</details>")];
+  const tree = [...Buffer.from('<!doctype html><details open><summary>scan_4217</summary>x: 1</details>'
+    + '<img id="pic" style="width:60px;height:40px" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==">')];
   const [, plotFile] = await call(`/api/upload?logbook=${lb}`, "POST", { file: ["scan_4217.html", "text/html", tree] });
   const [, dataFile] = await call(`/api/upload?logbook=${lb}`, "POST", { file: ["run 17.json", "application/json", [...Buffer.from('{"a": 1}')]] });
   const html = `<p>from the browser</p><figure class="image"><img src="${up.url}"></figure><p><a href="${plotFile.url}">scan_4217.html</a> <a href="${dataFile.url}">run 17.json</a></p>`;
@@ -84,7 +85,7 @@ try {
     return img.naturalWidth;
   });
   check(shown > 0, "its image comes through the service worker");
-  await mine.locator(".plot button").click();
+  await mine.locator(".plot .plot-toggle").click();
   const summary = await page.frameLocator(`#p-${post.id} .plot iframe`).locator("summary").textContent({ timeout: 10000 });
   check(summary === "scan_4217", "its interactive plot opens in a frame of its own");
   const plotFrame = page.frames().find((f) => /\/file\/[0-9a-f]{24}$/.test(f.url()));
@@ -96,6 +97,37 @@ try {
   });
   check(inside.origin === "null" && inside.storage === "blocked" && inside.parentPage === "blocked",
     "the plot runs in an origin of its own: neither the token nor the page can be reached from it");
+
+  // a picture clicked in the plot is shown in the viewer's own lightbox
+  await page.frameLocator(`#p-${post.id} .plot iframe`).locator("#pic").click();
+  await page.waitForSelector("#lightbox img", { timeout: 5000 });
+  check((await page.locator("#lightbox img").getAttribute("src")).startsWith("data:image/png"),
+    "a picture in the plot opens in the viewer's lightbox");
+  if (await page.locator("#lightbox").count()) await page.locator("#lightbox-close").click();
+  // the bar under the plot sets its height; the toggle hides it and shows it again
+  const plotIframe = mine.locator(".plot iframe");
+  await mine.locator(".plot-grip").scrollIntoViewIfNeeded();
+  const h0 = (await plotIframe.boundingBox()).height;
+  const grip = await mine.locator(".plot-grip").boundingBox();
+  await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2 + 150, { steps: 5 });
+  await page.mouse.up();
+  const h1 = (await plotIframe.boundingBox()).height;
+  check(Math.abs(h1 - h0 - 150) < 3, `dragging the bar under the plot makes it taller (${h0} -> ${h1})`);
+  await mine.locator(".plot .plot-toggle").click();
+  const hidden = await mine.locator(".plot-frame").isHidden();
+  await mine.locator(".plot .plot-toggle").click();
+  check(hidden && await mine.locator(".plot-frame").isVisible() && Math.abs((await plotIframe.boundingBox()).height - h1) < 3,
+    "the plot folds in and out again, keeping its height");
+  // in a tab of its own: its file, sandboxed there too, and a picture zooms inside it
+  const [tab] = await Promise.all([page.context().waitForEvent("page"), mine.locator(".plot .plot-tab").click()]);
+  await tab.waitForLoadState();
+  check(await tab.locator("summary").textContent({ timeout: 10000 }) === "scan_4217", "the plot opens in a tab of its own");
+  const tabInside = await tab.evaluate(() => self.origin);
+  await tab.locator("#pic").click();
+  check(tabInside === "null" && await tab.locator("#svz img").isVisible(), "in its tab it stays sandboxed and zooms its pictures itself");
+  await tab.close();
 
   const download = await page.evaluate(async (href) => {
     const r = await fetch(href);
@@ -168,7 +200,7 @@ try {
       await new Promise((r) => (img.complete ? r() : (img.addEventListener("load", r, { once: true }), img.addEventListener("error", r, { once: true }))));
       return img.naturalWidth;
     });
-    await post.locator(".plot button").click();
+    await post.locator(".plot .plot-toggle").click();
     const summary = await page.frameLocator(`#p-${keptPost.id} .plot iframe`).locator("summary").textContent({ timeout: 10000 });
     const badgeText = await page.locator("#token-badge").textContent();
     const composer = await page.locator("#composer").textContent();

@@ -36,6 +36,19 @@ self.addEventListener("message", (e) => {
   if (e.data && e.data.forgetFiles) e.waitUntil(caches.delete(CACHE));
 });
 
+// The script put into every plot (static/frame-zoom.js, kept with the site's files): a picture clicked in
+// it is shown in the viewer's lightbox, or zoomed in the plot's own tab. Without it the plot still shows.
+let zoomScript = null;
+async function frameZoom() {
+  if (zoomScript === null) {
+    const url = new URL("static/frame-zoom.js", self.registration.scope).href;
+    let r = await caches.match(url, { ignoreSearch: true });
+    if (!r) r = await fetch(url).catch(() => null);
+    zoomScript = r && r.ok ? `<script>${(await r.text()).replace(/<\//g, "<\\/")}</` + "script>" : "";
+  }
+  return zoomScript;
+}
+
 /** Ask a window of this site: for the token ({want: "auth"}) or a file kept in the folder ({want: "file", id}). */
 async function askPage(message, ok = (got) => got && got.token) {
   for (const client of await self.clients.matchAll({ type: "window" })) {
@@ -153,6 +166,7 @@ async function serve(kind, id, download, asked) {
     // an interactive plot: its scripts run, in an origin of their own (no token, no page)
     headers.set("Content-Type", "text/html; charset=utf-8");
     headers.set("Content-Security-Policy", "sandbox allow-scripts");
+    return new Response(new Blob([await r.blob(), await frameZoom()]), { headers });
   }
   return new Response(await r.blob(), { headers });
 }

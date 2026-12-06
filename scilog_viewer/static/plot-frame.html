@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>plot</title></head><body><script>
+// A plot of the SciLog viewer inside SciLog's own page (app.js, plotFrame). The viewer reads the plot from
+// SciLog and sends its HTML here once; it is written in this page, which the viewer opens from its own site
+// in a sandboxed frame (scripts, no origin of its own) -- so the plot runs under this site's script policy,
+// not SciLog's, and reaches neither SciLog's login nor this site's storage. The zoom script comes with it.
+// Written once: document.open removes this listener.
+addEventListener("message", function (e) {
+  // from the page around it, or -- in a tab of its own, which the viewer writes -- from the viewer that opened it
+  if (!(e.source === parent || (parent.opener && e.source === parent.opener))) return;
+  if (!e.data || typeof e.data.scilogViewerPlot !== "string") return;
+  var zoom = new URL("frame-zoom.js", location.href).href;
+  document.open();
+  document.write(e.data.scilogViewerPlot + "<script>window.SCILOG_VIEWER_HOST = " + (e.data.host ? "true" : "false") +
+                 ";<\/script><script src=\"" + zoom + "\"><\/script>");
+  document.close();
+});
+</script></body></html>

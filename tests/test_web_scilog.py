@@ -59,7 +59,8 @@ def test_the_viewer_runs_inside_scilogs_page_where_the_site_may_not_call_it(tmp_
         png = (ROOT / "android/app/src/main/res/mipmap-hdpi/ic_launcher.png").read_bytes()
         img = _api(base, token, "POST", "/filesnippet/files", form=("i.png", "image/png", png))["id"]
         plot = _api(base, token, "POST", "/filesnippet/files",
-                    form=("scan_4217.html", "text/html", b"<details open><summary>scan_4217</summary>x</details>"))["id"]
+                    form=("scan_4217.html", "text/html", b"<details open><summary>scan_4217</summary>x</details>"
+                          b'<img id="pic" style="width:60px;height:40px" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==">'))["id"]
         data = _api(base, token, "POST", "/filesnippet/files", form=("d.json", "application/json", b'{"a": 1}'))["id"]
         files = [{"fileHash": "hi", "fileId": img, "fileExtension": "image/png"},
                  {"fileHash": "hp", "fileId": plot, "fileExtension": "file/html"},

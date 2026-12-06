@@ -186,6 +186,9 @@ def test_the_server_needs_the_token_and_sandboxes_plots(server):
     assert len(posts["posts"]) == 2
     plot = opener.open(f"{base}/file/{'b' * 24}")
     assert plot.headers["Content-Security-Policy"] == "sandbox allow-scripts"
+    body = plot.read()
+    # the plot as stored, then the script that shows its pictures in the viewer's lightbox
+    assert body.startswith(b"<html><script>1</script></html>") and b"scilogViewerImage" in body and body.endswith(b"</script>")
     download = opener.open(f"{base}/file/{'b' * 24}?download=1")
     assert download.headers["Content-Type"] == "application/octet-stream" and "attachment" in download.headers["Content-Disposition"]
     with pytest.raises(urllib.error.HTTPError):
